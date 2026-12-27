@@ -49,18 +49,47 @@ actions!(
 );
 
 pub fn register_app_keybindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let (k, o, n, sn, v1, v2, v3, b, i, r, q) = (
+        "cmd-k",
+        "cmd-o",
+        "cmd-n",
+        "cmd-shift-n",
+        "cmd-1",
+        "cmd-2",
+        "cmd-3",
+        "cmd-b",
+        "cmd-i",
+        "cmd-r",
+        "cmd-q",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (k, o, n, sn, v1, v2, v3, b, i, r, q) = (
+        "ctrl-k",
+        "ctrl-o",
+        "ctrl-n",
+        "ctrl-shift-n",
+        "ctrl-1",
+        "ctrl-2",
+        "ctrl-3",
+        "ctrl-b",
+        "ctrl-i",
+        "ctrl-r",
+        "ctrl-q",
+    );
+
     cx.bind_keys([
-        KeyBinding::new("secondary-k", OpenPalette, None),
-        KeyBinding::new("secondary-o", OpenFolder, None),
-        KeyBinding::new("secondary-n", NewNote, None),
-        KeyBinding::new("secondary-shift-n", NewFolder, None),
-        KeyBinding::new("secondary-1", ViewGraph, None),
-        KeyBinding::new("secondary-2", ViewTable, None),
-        KeyBinding::new("secondary-3", ViewSplit, None),
-        KeyBinding::new("secondary-b", ToggleSidebar, None),
-        KeyBinding::new("secondary-i", ToggleInspector, None),
-        KeyBinding::new("secondary-r", RefreshVault, None),
-        KeyBinding::new("secondary-q", QuitApp, None),
+        KeyBinding::new(k, OpenPalette, None),
+        KeyBinding::new(o, OpenFolder, None),
+        KeyBinding::new(n, NewNote, None),
+        KeyBinding::new(sn, NewFolder, None),
+        KeyBinding::new(v1, ViewGraph, None),
+        KeyBinding::new(v2, ViewTable, None),
+        KeyBinding::new(v3, ViewSplit, None),
+        KeyBinding::new(b, ToggleSidebar, None),
+        KeyBinding::new(i, ToggleInspector, None),
+        KeyBinding::new(r, RefreshVault, None),
+        KeyBinding::new(q, QuitApp, None),
         KeyBinding::new("escape", EscapeAction, None),
         KeyBinding::new("r", ReheatGraph, Some("RustidianWorkspace")),
         KeyBinding::new("f", FitGraph, Some("RustidianWorkspace")),

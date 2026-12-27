@@ -33,9 +33,14 @@ actions!(
     ]
 );
 
-/// Registers cross-platform key bindings (`secondary` = Cmd on macOS, Ctrl on Windows/Linux)
+/// Registers cross-platform key bindings (`cmd` on macOS, `ctrl` on Windows/Linux)
 /// for all [`PaperInput`] instances.
 pub fn register_input_keybindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let (select_all, paste, copy, cut) = ("cmd-a", "cmd-v", "cmd-c", "cmd-x");
+    #[cfg(not(target_os = "macos"))]
+    let (select_all, paste, copy, cut) = ("ctrl-a", "ctrl-v", "ctrl-c", "ctrl-x");
+
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("PaperInput")),
         KeyBinding::new("delete", Delete, Some("PaperInput")),
@@ -43,10 +48,10 @@ pub fn register_input_keybindings(cx: &mut App) {
         KeyBinding::new("right", Right, Some("PaperInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("PaperInput")),
         KeyBinding::new("shift-right", SelectRight, Some("PaperInput")),
-        KeyBinding::new("secondary-a", SelectAll, Some("PaperInput")),
-        KeyBinding::new("secondary-v", Paste, Some("PaperInput")),
-        KeyBinding::new("secondary-c", Copy, Some("PaperInput")),
-        KeyBinding::new("secondary-x", Cut, Some("PaperInput")),
+        KeyBinding::new(select_all, SelectAll, Some("PaperInput")),
+        KeyBinding::new(paste, Paste, Some("PaperInput")),
+        KeyBinding::new(copy, Copy, Some("PaperInput")),
+        KeyBinding::new(cut, Cut, Some("PaperInput")),
         KeyBinding::new("home", Home, Some("PaperInput")),
         KeyBinding::new("end", End, Some("PaperInput")),
         KeyBinding::new("enter", Submit, Some("PaperInput")),
