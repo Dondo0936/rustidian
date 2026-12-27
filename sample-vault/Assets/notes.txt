@@ -1,0 +1,2 @@
+Rustidian handles regular files alongside Markdown notes.
+Select this file in the Folder tree, Force Graph, or Table view to inspect its metadata, reveal it in Finder/Explorer, or open it with your system default app.
