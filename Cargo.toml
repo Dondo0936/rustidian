@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Native Rust second-brain file manager with force-directed graph, built on GPUI and Giấy UI design rules"
 license = "MIT"
+repository = "https://github.com/Dondo0936/rustidian"
+readme = "README.md"
+keywords = ["gpui", "file-manager", "knowledge-graph", "obsidian", "desktop"]
+categories = ["gui", "filesystem"]
 
 [dependencies]
 anyhow = "1.0"

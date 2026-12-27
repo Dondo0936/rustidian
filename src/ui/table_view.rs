@@ -325,6 +325,7 @@ impl RustidianApp {
         };
 
         let header = div()
+            .w_full()
             .flex()
             .items_center()
             .h(px(30.))
@@ -332,12 +333,13 @@ impl RustidianApp {
             .bg(Theme::surface())
             .border_b_1()
             .border_color(Theme::hairline())
+            .overflow_hidden()
             .text_size(px(Theme::TEXT_SM))
             .font_weight(FontWeight::MEDIUM)
             .text_color(Theme::ink_muted())
             .child(
                 div()
-                    .w(px(28.))
+                    .w(px(26.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -364,20 +366,22 @@ impl RustidianApp {
                     ),
             )
             .child(self.sort_header("Name", SortColumn::Name, None, false, cx))
-            .child(self.sort_header("Folder", SortColumn::Folder, Some(118.0), false, cx))
-            .child(self.sort_header("Links", SortColumn::Links, Some(64.0), true, cx))
-            .child(self.sort_header("Back", SortColumn::Backlinks, Some(52.0), true, cx))
+            .child(self.sort_header("Folder", SortColumn::Folder, Some(94.0), false, cx))
+            .child(self.sort_header("Links", SortColumn::Links, Some(54.0), true, cx))
+            .child(self.sort_header("Back", SortColumn::Backlinks, Some(42.0), true, cx))
             .child(
                 div()
                     .id("tbl-col-tags")
-                    .w(px(104.))
+                    .w(px(86.))
                     .flex_shrink_0()
-                    .pl(px(10.))
+                    .pl(px(8.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .paper_tooltip("Inline #tags extracted from each note")
                     .child("Tags"),
             )
-            .child(self.sort_header("Size", SortColumn::Size, Some(68.0), true, cx))
-            .child(self.sort_header("Modified", SortColumn::Modified, Some(112.0), true, cx));
+            .child(self.sort_header("Size", SortColumn::Size, Some(58.0), true, cx))
+            .child(self.sort_header("Modified", SortColumn::Modified, Some(118.0), true, cx));
 
         let body = if total_rows == 0 {
             let has_filters = self.has_active_filters();
@@ -476,10 +480,12 @@ impl RustidianApp {
                             items.push(
                                 div()
                                     .id(SharedString::from(format!("tbl-row-{fid}")))
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .h(px(Theme::ROW_H))
                                     .px(px(12.))
+                                    .overflow_hidden()
                                     .bg(row_bg)
                                     .border_b_1()
                                     .border_color(Theme::hairline())
@@ -505,7 +511,7 @@ impl RustidianApp {
                                     // Checkbox
                                     .child(
                                         div()
-                                            .w(px(28.))
+                                            .w(px(26.))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -537,10 +543,11 @@ impl RustidianApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w(px(130.))
+                                            .min_w(px(110.))
                                             .flex()
                                             .items_center()
                                             .gap(px(7.))
+                                            .pr(px(6.))
                                             .overflow_hidden()
                                             .child(
                                                 div()
@@ -577,7 +584,7 @@ impl RustidianApp {
                                     // Folder badge tinted by branch color
                                     .child(
                                         div()
-                                            .w(px(118.))
+                                            .w(px(94.))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -609,11 +616,13 @@ impl RustidianApp {
                                     // Outgoing links
                                     .child(
                                         div()
-                                            .w(px(64.))
+                                            .w(px(54.))
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
-                                            .gap(px(4.))
+                                            .gap(px(3.))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
                                             .font_family(Theme::font_mono())
                                             .text_size(px(Theme::TEXT_SM))
                                             .child(
@@ -644,8 +653,10 @@ impl RustidianApp {
                                     // Backlinks
                                     .child(
                                         div()
-                                            .w(px(52.))
+                                            .w(px(42.))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
                                             .text_right()
                                             .font_family(Theme::font_mono())
                                             .text_size(px(Theme::TEXT_SM))
@@ -660,9 +671,9 @@ impl RustidianApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("tbl-tags-{fid}")))
-                                            .w(px(104.))
+                                            .w(px(86.))
                                             .flex_shrink_0()
-                                            .pl(px(10.))
+                                            .pl(px(8.))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -676,22 +687,28 @@ impl RustidianApp {
                                     // Size
                                     .child(
                                         div()
-                                            .w(px(68.))
+                                            .w(px(58.))
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
                                             .text_right()
                                             .font_family(Theme::font_mono())
-                                            .text_size(px(Theme::TEXT_SM))
+                                            .text_size(px(11.))
                                             .text_color(Theme::ink_muted())
                                             .child(file.formatted_size()),
                                     )
                                     // Modified
                                     .child(
                                         div()
-                                            .w(px(112.))
+                                            .w(px(118.))
                                             .flex_shrink_0()
+                                            .pl(px(6.))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
                                             .text_right()
                                             .font_family(Theme::font_mono())
-                                            .text_size(px(Theme::TEXT_SM))
+                                            .text_size(px(11.))
                                             .text_color(Theme::ink_muted())
                                             .child(file.formatted_modified()),
                                     ),
@@ -752,6 +769,8 @@ impl RustidianApp {
             .id(SharedString::from(format!("sort-{label}")))
             .flex()
             .items_center()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .cursor_pointer()
             .text_color(if active { Theme::ink() } else { Theme::ink_muted() })
             .hover(|s| s.text_color(Theme::ink()))
@@ -770,7 +789,7 @@ impl RustidianApp {
         if let Some(w) = width {
             el = el.w(px(w)).flex_shrink_0();
         } else {
-            el = el.flex_1().min_w(px(130.));
+            el = el.flex_1().min_w(px(110.));
         }
         if align_right {
             el = el.justify_end();
