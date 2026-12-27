@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -16,6 +16,7 @@ use crate::assets::{
     ICON_FOLDER_OPEN, ICON_FOLDER_PLUS, ICON_GRAPH, ICON_INSPECTOR, ICON_PLUS, ICON_REFRESH,
     ICON_SEARCH, ICON_SIDEBAR, ICON_SPLIT, ICON_TABLE,
 };
+use crate::colors::{ColorStore, format_hex, parse_hex};
 use crate::graph::{ForceGraph, GraphOptions, NodeKind};
 use crate::theme::Theme;
 use crate::ui::input::{InputStyle, PaperInput};
@@ -27,6 +28,9 @@ use crate::vault::{
     VaultIndex, WATCHER_POLL_INTERVAL, create_folder_dir, create_note_file, drain_watcher_ready,
     start_vault_watcher, trash_paths,
 };
+
+/// Progressive disclosure step inside crowded folders (inspired by `giay-ui` `hang-hoa` `STEP = 20`).
+pub const SIDEBAR_FOLDER_PAGE_STEP: usize = 20;
 
 actions!(
     rustidian,
@@ -107,6 +111,7 @@ pub enum ViewMode {
 pub enum Selection {
     None,
     File(usize),
+    Folder(String),
     Unresolved(String),
 }
 
@@ -153,6 +158,7 @@ pub struct ToastNotice {
 pub struct RustidianApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) vault: VaultIndex,
+    pub(crate) colors: ColorStore,
     pub(crate) graph: ForceGraph,
     pub(crate) view_mode: ViewMode,
 
@@ -161,7 +167,17 @@ pub struct RustidianApp {
     pub(crate) folder_filter: Option<String>,
     pub(crate) tag_filter: Option<String>,
     pub(crate) quick_filter: QuickFilter,
-    pub(crate) collapsed_folders: HashSet<String>,
+
+    // Bounded Collapsible Explorer Tree State (handles large folders cleanly!)
+    pub(crate) expanded_folders: HashSet<String>,
+    pub(crate) folder_file_limits: HashMap<String, usize>,
+    pub(crate) root_files_expanded: bool,
+    pub(crate) tags_expanded: bool,
+    pub(crate) sidebar_query: String,
+    pub(crate) sidebar_filter_input: Entity<PaperInput>,
+
+    // Custom Hex Color Input (Inspector)
+    pub(crate) color_hex_input: Entity<PaperInput>,
 
     // Table State
     pub(crate) table_query: String,
@@ -198,12 +214,34 @@ pub struct RustidianApp {
     watcher_rx: Option<mpsc::Receiver<()>>,
 }
 
+/// Computes smart default expanded folders:
+/// - Small vaults (<= 25 files): expand top-level folders so everything is immediately visible.
+/// - Large real folders (> 25 files, e.g., codebases): keep subfolders collapsed on launch
+///   so the left panel never expands endlessly.
+fn default_expanded_folders(vault: &VaultIndex) -> HashSet<String> {
+    if vault.files.len() <= 25 {
+        vault
+            .folders
+            .iter()
+            .filter(|f| f.depth == 0)
+            .map(|f| f.rel_path.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    }
+}
+
 impl RustidianApp {
     pub fn new(initial_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let vault = VaultIndex::scan(&initial_path).unwrap_or_else(|_| {
             VaultIndex::scan(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
                 .expect("fallback vault directory must be readable")
         });
+
+        let colors = ColorStore::load(&vault.root);
+        let expanded_folders = default_expanded_folders(&vault);
+        let root_files_expanded = vault.files.len() <= 40 || vault.folders.is_empty();
+        let tags_expanded = !vault.tags.is_empty() && vault.tags.len() <= 12;
 
         let (watcher, watcher_rx) = match start_vault_watcher(&vault.root) {
             Ok((w, rx)) => (Some(w), Some(rx)),
@@ -220,9 +258,51 @@ impl RustidianApp {
 
         let weak_self = cx.entity().downgrade();
 
+        // Sidebar sticky quick-filter input
+        let sidebar_filter_input = cx.new(|cx| {
+            let mut input = PaperInput::new("Filter explorer...", InputStyle::Compact, cx);
+            let weak = weak_self.clone();
+            input.set_on_change(move |text, _, cx| {
+                let text = text.to_string();
+                let _ = weak.update(cx, |this, cx| {
+                    this.sidebar_query = text;
+                    cx.notify();
+                });
+            });
+            let weak_esc = weak_self.clone();
+            input.set_on_cancel(move |window, cx| {
+                let _ = weak_esc.update(cx, |this, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                });
+            });
+            input
+        });
+
+        // Inspector custom hex color input
+        let color_hex_input = cx.new(|cx| {
+            let mut input = PaperInput::new("#0f766e", InputStyle::Compact, cx);
+            let weak_sub = weak_self.clone();
+            input.set_on_submit(move |text, window, cx| {
+                let raw = text.to_string();
+                let _ = weak_sub.update(cx, |this, cx| {
+                    this.apply_custom_hex_to_selection(&raw, window, cx);
+                });
+            });
+            let weak_esc = weak_self.clone();
+            input.set_on_cancel(move |window, cx| {
+                let _ = weak_esc.update(cx, |this, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                });
+            });
+            input
+        });
+
         // Table search input
         let table_filter_input = cx.new(|cx| {
-            let mut input = PaperInput::new("Filter files, folders, #tags...", InputStyle::Compact, cx);
+            let mut input =
+                PaperInput::new("Filter files, folders, #tags...", InputStyle::Compact, cx);
             let weak = weak_self.clone();
             input.set_on_change(move |text, _, cx| {
                 let text = text.to_string();
@@ -288,7 +368,11 @@ impl RustidianApp {
 
         // Create Note / Folder modal input
         let create_input = cx.new(|cx| {
-            let mut input = PaperInput::new("Note title or path (e.g. Notes/Ideas)", InputStyle::Compact, cx);
+            let mut input = PaperInput::new(
+                "Note title or path (e.g. Notes/Ideas)",
+                InputStyle::Compact,
+                cx,
+            );
             let weak_submit = weak_self.clone();
             input.set_on_submit(move |text, window, cx| {
                 let name = text.to_string();
@@ -310,9 +394,7 @@ impl RustidianApp {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        // Background animation & filesystem watcher loop:
-        // - Advances force physics at 60fps ONLY while unsettled (0% idle CPU once settled).
-        // - Checks native OS watcher & toast expiry gently in the background.
+        // Background animation & filesystem watcher loop
         let loop_weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let mut last_watch_poll = Instant::now();
@@ -370,13 +452,20 @@ impl RustidianApp {
         Self {
             focus_handle,
             vault,
+            colors,
             graph,
             view_mode: ViewMode::Graph,
             selection: initial_selection,
             folder_filter: None,
             tag_filter: None,
             quick_filter: QuickFilter::All,
-            collapsed_folders: HashSet::new(),
+            expanded_folders,
+            folder_file_limits: HashMap::new(),
+            root_files_expanded,
+            tags_expanded,
+            sidebar_query: String::new(),
+            sidebar_filter_input,
+            color_hex_input,
             table_query: String::new(),
             table_filter_input,
             table_sort: SortColumn::Name,
@@ -411,11 +500,116 @@ impl RustidianApp {
         });
     }
 
+    pub(crate) fn has_active_filters(&self) -> bool {
+        self.folder_filter.is_some()
+            || self.tag_filter.is_some()
+            || self.quick_filter != QuickFilter::All
+            || !self.sidebar_query.trim().is_empty()
+            || !self.table_query.trim().is_empty()
+    }
+
+    pub(crate) fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_filter = None;
+        self.tag_filter = None;
+        self.quick_filter = QuickFilter::All;
+        self.sidebar_query.clear();
+        self.table_query.clear();
+        self.sidebar_filter_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        self.table_filter_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        self.rebuild_graph(cx);
+    }
+
+    // ── Editable Color Overrides (Individual File or Folder) ─────────────────
+    pub(crate) fn set_file_color_override(
+        &mut self,
+        rel_path: &str,
+        hex: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.colors.set_file_color(rel_path, hex);
+        if let Err(err) = self.colors.save(&self.vault.root) {
+            self.show_toast(format!("Could not save color: {err}"), true);
+        } else {
+            self.show_toast(format!("Updated color to {}", format_hex(hex)), false);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_file_color_override(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.colors.clear_file_color(rel_path) {
+            let _ = self.colors.save(&self.vault.root);
+            self.show_toast("Reset file to hierarchy color", false);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_folder_color_override(
+        &mut self,
+        folder_rel: &str,
+        hex: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.colors.set_folder_color(folder_rel, hex);
+        if let Err(err) = self.colors.save(&self.vault.root) {
+            self.show_toast(format!("Could not save folder color: {err}"), true);
+        } else {
+            self.show_toast(
+                format!("Updated {folder_rel}/ to {}", format_hex(hex)),
+                false,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_folder_color_override(
+        &mut self,
+        folder_rel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.colors.clear_folder_color(folder_rel) {
+            let _ = self.colors.save(&self.vault.root);
+            self.show_toast(format!("Reset {folder_rel}/ to hierarchy color"), false);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn apply_custom_hex_to_selection(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hex) = parse_hex(raw) else {
+            self.show_toast("Enter a valid hex color like #0f766e or #1a73e8", true);
+            cx.notify();
+            return;
+        };
+        match self.selection.clone() {
+            Selection::File(fid) => {
+                if let Some(rel) = self.vault.files.get(fid).map(|f| f.rel_path.clone()) {
+                    self.set_file_color_override(&rel, hex, cx);
+                }
+            }
+            Selection::Folder(folder_rel) => {
+                self.set_folder_color_override(&folder_rel, hex, cx);
+            }
+            _ => {}
+        }
+        window.focus(&self.focus_handle, cx);
+    }
+
     pub(crate) fn open_vault_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match VaultIndex::scan(&path) {
             Ok(vault) => {
                 let label = vault.name.clone();
                 let count = vault.files.len();
+                let colors = ColorStore::load(&vault.root);
+                let expanded_folders = default_expanded_folders(&vault);
+                let root_files_expanded = vault.files.len() <= 40 || vault.folders.is_empty();
+                let tags_expanded = !vault.tags.is_empty() && vault.tags.len() <= 12;
+
                 let (watcher, watcher_rx) = match start_vault_watcher(&vault.root) {
                     Ok((w, rx)) => (Some(w), Some(rx)),
                     Err(_) => (None, None),
@@ -423,8 +617,13 @@ impl RustidianApp {
                 self.folder_filter = None;
                 self.tag_filter = None;
                 self.quick_filter = QuickFilter::All;
+                self.sidebar_query.clear();
+                self.table_query.clear();
                 self.table_selected.clear();
-                self.collapsed_folders.clear();
+                self.expanded_folders = expanded_folders;
+                self.folder_file_limits.clear();
+                self.root_files_expanded = root_files_expanded;
+                self.tags_expanded = tags_expanded;
                 self.hovered_node = None;
                 self.selection = vault
                     .file_by_rel_path("README.md")
@@ -434,6 +633,7 @@ impl RustidianApp {
                 self.graph = ForceGraph::from_vault(&vault, self.graph.options, None, None, None);
                 self.needs_initial_fit = true;
                 self.vault = vault;
+                self.colors = colors;
                 self._watcher = watcher;
                 self.watcher_rx = watcher_rx;
                 self.show_toast(format!("Opened {label} ({count} files)"), false);
@@ -451,6 +651,10 @@ impl RustidianApp {
             Selection::File(id) => self.vault.files.get(*id).map(|f| f.rel_path.clone()),
             _ => None,
         };
+        let prev_folder = match &self.selection {
+            Selection::Folder(f) => Some(f.clone()),
+            _ => None,
+        };
         let prev_unresolved = match &self.selection {
             Selection::Unresolved(k) => Some(k.clone()),
             _ => None,
@@ -464,6 +668,12 @@ impl RustidianApp {
                         .file_by_rel_path(&rel)
                         .map(|f| Selection::File(f.id))
                         .unwrap_or(Selection::None)
+                } else if let Some(folder) = prev_folder {
+                    if vault.folders.iter().any(|f| f.rel_path == folder) {
+                        Selection::Folder(folder)
+                    } else {
+                        Selection::None
+                    }
                 } else if let Some(key) = prev_unresolved {
                     if vault.unresolved.iter().any(|u| u.key == key) {
                         Selection::Unresolved(key)
@@ -513,15 +723,30 @@ impl RustidianApp {
     }
 
     pub(crate) fn select_file(&mut self, file_id: usize, cx: &mut Context<Self>) {
-        if file_id < self.vault.files.len() {
+        if let Some(file) = self.vault.files.get(file_id) {
+            // Auto-expand ancestor folders in sidebar so selected file stays visible in hierarchy
+            let mut cur = file.folder.as_str();
+            while !cur.is_empty() {
+                self.expanded_folders.insert(cur.to_string());
+                cur = match cur.rfind('/') {
+                    Some(idx) => &cur[..idx],
+                    None => "",
+                };
+            }
             self.selection = Selection::File(file_id);
             self.show_inspector = true;
             cx.notify();
         }
     }
 
+    pub(crate) fn select_folder(&mut self, folder_rel: String, cx: &mut Context<Self>) {
+        self.selection = Selection::Folder(folder_rel);
+        self.show_inspector = true;
+        cx.notify();
+    }
+
     pub(crate) fn focus_file_in_graph(&mut self, file_id: usize, cx: &mut Context<Self>) {
-        self.selection = Selection::File(file_id);
+        self.select_file(file_id, cx);
         if self.view_mode == ViewMode::Table {
             self.view_mode = ViewMode::Graph;
         }
@@ -546,8 +771,7 @@ impl RustidianApp {
                 self.reload_vault_internal(false, cx);
                 if let Some(file) = self.vault.file_by_rel_path(&rel) {
                     let fid = file.id;
-                    self.selection = Selection::File(fid);
-                    self.show_inspector = true;
+                    self.select_file(fid, cx);
                 }
                 self.show_toast(format!("Created {rel}"), false);
                 cx.notify();
@@ -692,7 +916,12 @@ impl RustidianApp {
         .detach();
     }
 
-    pub(crate) fn open_create_modal(&mut self, kind: CreateKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_create_modal(
+        &mut self,
+        kind: CreateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette_open = false;
         self.create_modal = Some(kind);
         self.create_input.update(cx, |input, cx| {
@@ -702,13 +931,21 @@ impl RustidianApp {
         cx.notify();
     }
 
-    pub(crate) fn commit_create_modal(&mut self, raw_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn commit_create_modal(
+        &mut self,
+        raw_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(kind) = self.create_modal.take() else {
             return;
         };
-        let folder = self.folder_filter.as_deref().unwrap_or("");
+        let target_folder = match &self.selection {
+            Selection::Folder(f) => f.as_str(),
+            _ => self.folder_filter.as_deref().unwrap_or(""),
+        };
         match kind {
-            CreateKind::Note => match create_note_file(&self.vault.root, folder, raw_name) {
+            CreateKind::Note => match create_note_file(&self.vault.root, target_folder, raw_name) {
                 Ok(path) => {
                     let rel = path
                         .strip_prefix(&self.vault.root)
@@ -716,25 +953,39 @@ impl RustidianApp {
                         .unwrap_or_default();
                     self.reload_vault_internal(false, cx);
                     if let Some(file) = self.vault.file_by_rel_path(&rel) {
-                        self.selection = Selection::File(file.id);
-                        self.show_inspector = true;
+                        let fid = file.id;
+                        self.select_file(fid, cx);
+                        // Edge case from giay-ui `hang-hoa`: tell user clearly if active filter hides newly created file
+                        let hidden_by_filter = self.has_active_filters()
+                            && !self.filtered_table_files().contains(&fid);
+                        if hidden_by_filter {
+                            self.show_toast(
+                                format!("Created {rel} (hidden by active filter)"),
+                                false,
+                            );
+                        } else {
+                            self.show_toast(format!("Created {rel}"), false);
+                        }
+                    } else {
+                        self.show_toast(format!("Created {rel}"), false);
                     }
-                    self.show_toast(format!("Created {rel}"), false);
                 }
                 Err(err) => {
                     self.show_toast(format!("{err}"), true);
                 }
             },
-            CreateKind::Folder => match create_folder_dir(&self.vault.root, folder, raw_name) {
+            CreateKind::Folder => match create_folder_dir(&self.vault.root, target_folder, raw_name)
+            {
                 Ok(path) => {
                     let rel = path
                         .strip_prefix(&self.vault.root)
                         .map(crate::vault::normalize_rel_path)
                         .unwrap_or_default();
                     self.reload_vault_internal(false, cx);
-                    self.folder_filter = Some(rel.clone());
+                    self.expanded_folders.insert(rel.clone());
+                    self.selection = Selection::Folder(rel.clone());
                     self.rebuild_graph(cx);
-                    self.show_toast(format!("Created folder {rel}"), false);
+                    self.show_toast(format!("Created folder {rel}/"), false);
                 }
                 Err(err) => {
                     self.show_toast(format!("{err}"), true);
@@ -855,12 +1106,12 @@ impl RustidianApp {
         match self.drag_mode {
             DragMode::ResizeSidebar { start_x, start_w } => {
                 let dx = f32::from(ev.position.x - start_x);
-                self.sidebar_width = (start_w + dx).clamp(190.0, 420.0);
+                self.sidebar_width = (start_w + dx).clamp(200.0, 420.0);
                 cx.notify();
             }
             DragMode::ResizeInspector { start_x, start_w } => {
                 let dx = f32::from(start_x - ev.position.x);
-                self.inspector_width = (start_w + dx).clamp(260.0, 540.0);
+                self.inspector_width = (start_w + dx).clamp(270.0, 540.0);
                 cx.notify();
             }
             DragMode::PanGraph { last_pos } => {
@@ -932,12 +1183,16 @@ impl RustidianApp {
                 }
             }
             NodeKind::Folder { rel_path, .. } => {
-                if self.folder_filter.as_deref() == Some(rel_path.as_str()) {
-                    self.folder_filter = None;
-                } else {
-                    self.folder_filter = Some(rel_path.clone());
+                // Single click inspects folder (including its color picker!); double-click toggles folder scope
+                self.select_folder(rel_path.clone(), cx);
+                if double_click {
+                    if self.folder_filter.as_deref() == Some(rel_path.as_str()) {
+                        self.folder_filter = None;
+                    } else {
+                        self.folder_filter = Some(rel_path.clone());
+                    }
+                    self.rebuild_graph(cx);
                 }
-                self.rebuild_graph(cx);
             }
             NodeKind::Tag { tag } => {
                 if self.tag_filter.as_deref() == Some(tag.as_str()) {
@@ -1128,10 +1383,15 @@ impl RustidianApp {
                             .child(kbd_hint(if shortcut_mod == "⌘" { "⌘K" } else { "Ctrl+K" })),
                     )
                     .child(
-                        action_button("btn-new-note", "New Note", Some(ICON_PLUS), ButtonVariant::Ink)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_create_modal(CreateKind::Note, window, cx);
-                            })),
+                        action_button(
+                            "btn-new-note",
+                            "New Note",
+                            Some(ICON_PLUS),
+                            ButtonVariant::Ink,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_create_modal(CreateKind::Note, window, cx);
+                        })),
                     )
                     .child(
                         tool_button("btn-new-folder", ICON_FOLDER_PLUS, false).on_click(
@@ -1158,7 +1418,12 @@ impl RustidianApp {
             )
     }
 
-    fn render_splitter(&self, id: &'static str, is_sidebar: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_splitter(
+        &self,
+        id: &'static str,
+        is_sidebar: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .id(id)
             .w(px(1.))
@@ -1190,10 +1455,14 @@ impl RustidianApp {
             CreateKind::Note => "New Markdown Note",
             CreateKind::Folder => "New Folder",
         };
-        let target_dir = self
-            .folder_filter
-            .clone()
-            .unwrap_or_else(|| "/ (vault root)".to_string());
+        let target_dir = match &self.selection {
+            Selection::Folder(f) => format!("{f}/"),
+            _ => self
+                .folder_filter
+                .as_ref()
+                .map(|f| format!("{f}/"))
+                .unwrap_or_else(|| "/ (vault root)".to_string()),
+        };
 
         div()
             .id("create-modal-scrim")

@@ -12,7 +12,7 @@ use crate::ui::primitives::{ButtonVariant, action_button, filter_pill, icon};
 impl RustidianApp {
     /// Dense virtualized file table inspired by Giấy UI `hang-hoa`:
     /// - Zero-jump 36px toolbar that swaps cleanly between Filter bar and Batch Action bar.
-    /// - `28px` rows, right-aligned monospace metrics, and Stamp Red unresolved counters.
+    /// - `28px` rows with Perplexity/Google hierarchy color swatches and Stamp Red unresolved counters.
     pub(crate) fn render_table_view(
         &mut self,
         _window: &mut Window,
@@ -27,7 +27,7 @@ impl RustidianApp {
         let filtered_for_list = filtered_ids.clone();
         let filtered_for_toggle_all = filtered_ids.clone();
 
-        // Zero-jump 36px bar: exact same height whether filtering or batch-acting!
+        // Zero-jump 36px bar
         let toolbar = if selected_count > 0 {
             div()
                 .flex()
@@ -221,12 +221,12 @@ impl RustidianApp {
                     ),
             )
             .child(self.sort_header("Name", SortColumn::Name, None, false, cx))
-            .child(self.sort_header("Folder", SortColumn::Folder, Some(130.0), false, cx))
+            .child(self.sort_header("Folder", SortColumn::Folder, Some(150.0), false, cx))
             .child(self.sort_header("Links", SortColumn::Links, Some(72.0), true, cx))
             .child(self.sort_header("Back", SortColumn::Backlinks, Some(64.0), true, cx))
             .child(
                 div()
-                    .w(px(140.))
+                    .w(px(130.))
                     .flex_shrink_0()
                     .pl(px(12.))
                     .child("Tags"),
@@ -262,6 +262,14 @@ impl RustidianApp {
                             let is_checked = this.table_selected.contains(&fid);
                             let broken = file.broken_link_count();
                             let resolved = file.resolved_link_count();
+                            let color = this
+                                .colors
+                                .resolve_file(&this.vault, &file.rel_path, &file.folder);
+                            let folder_color = if file.folder.is_empty() {
+                                None
+                            } else {
+                                Some(this.colors.resolve_folder(&this.vault, &file.folder))
+                            };
                             let folder_label = if file.folder.is_empty() {
                                 "/".to_string()
                             } else {
@@ -330,7 +338,7 @@ impl RustidianApp {
                                                 })),
                                             ),
                                     )
-                                    // Name
+                                    // Name + square color swatch
                                     .child(
                                         div()
                                             .flex_1()
@@ -339,6 +347,14 @@ impl RustidianApp {
                                             .items_center()
                                             .gap(px(7.))
                                             .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .size(px(8.))
+                                                    .flex_shrink_0()
+                                                    .bg(color.tint)
+                                                    .border_1()
+                                                    .border_color(color.accent),
+                                            )
                                             .child(icon(
                                                 if file.is_markdown {
                                                     ICON_FILE_TEXT
@@ -363,20 +379,35 @@ impl RustidianApp {
                                                     .child(file.name.clone()),
                                             ),
                                     )
-                                    // Folder
+                                    // Folder badge tinted by branch color
                                     .child(
                                         div()
-                                            .w(px(130.))
+                                            .w(px(150.))
                                             .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
                                             .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .font_family(Theme::font_mono())
-                                            .text_size(px(Theme::TEXT_SM))
-                                            .text_color(Theme::ink_muted())
-                                            .child(folder_label),
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(folder_color
+                                                        .map(|c| c.tint)
+                                                        .unwrap_or_else(Theme::track))
+                                                    .text_color(folder_color
+                                                        .map(|c| c.accent)
+                                                        .unwrap_or_else(Theme::ink_muted))
+                                                    .font_family(Theme::font_mono())
+                                                    .text_size(px(11.))
+                                                    .child(folder_label),
+                                            ),
                                     )
-                                    // Outgoing links (shows stamp red count when broken links exist!)
+                                    // Outgoing links
                                     .child(
                                         div()
                                             .w(px(72.))
@@ -422,7 +453,7 @@ impl RustidianApp {
                                     // Tags
                                     .child(
                                         div()
-                                            .w(px(140.))
+                                            .w(px(130.))
                                             .flex_shrink_0()
                                             .pl(px(12.))
                                             .overflow_hidden()
@@ -464,7 +495,6 @@ impl RustidianApp {
             )
         };
 
-        // Square paper container (`0px` corners)
         div()
             .flex_1()
             .size_full()

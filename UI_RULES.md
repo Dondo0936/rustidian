@@ -15,10 +15,14 @@ Rustidian translates the design rules of **Giấy UI** (`giay-ui`: `base.css`, `
    - Empty drop targets and pending creation rows use dashed outlines (`#c9cdd3`).
 
 3. **Color only when it carries meaning** (*"Màu chỉ dùng khi có nghĩa"*)
-   - Default chrome is pure paper white (`#ffffff`) and ink (`#151515`), separated by `1px` hairlines (`rgba(0, 0, 0, 0.10)`).
-   - **Stamp Red (`#b3122a`)**: Reserved strictly for items requiring user attention — broken/unresolved links, filesystem errors, and destructive actions (Move to Trash).
-   - **Ballpoint Blue (`#2438c4`)**: Reserved strictly for active focus marks, newly created files, and highlighted graph link connections.
-   - **Added Green (`#17723a`)**: Reserved strictly for positive additions (newly resolved notes / newly indexed files).
+   - Default chrome stays pure paper white (`#ffffff`) and ink (`#151515`), separated by `1px` hairlines (`rgba(0, 0, 0, 0.10)`).
+   - **Hierarchy Tonal Palette (Perplexity + Google Material 3 Light-Mode Guidelines)**:
+     - Top-level folders automatically separate across 8 high-contrast, light-paper categorical hues (`Perplexity Teal #0f766e`, `Google Blue #1a73e8`, `Warm Ochre #c26401`, `Google Green #188038`, `Royal Violet #7627bb`, `Terracotta #d93025`, `Cobalt Indigo #3f51b5`, `Berry Rose #b80672`).
+     - Deeper subfolders and files step smoothly along a tonal luminance gradient by hierarchy depth (`depth 0 → 1 → 2 → 3+`) with soft `Tone ~95` paper washes.
+     - Every individual file and folder color is editable by the user in the Inspector (curated swatches or custom `#RRGGBB` hex) and persisted per vault in `.rustidian-colors.json`.
+   - **Stamp Red (`#b3122a`)**: Reserved strictly for items requiring user attention — broken/unresolved links (paired with dashed strokes), filesystem errors, and destructive actions (Move to Trash).
+   - **Ballpoint Blue (`#2438c4`)**: Active link focus fallback when neutral.
+   - **Added Green (`#17723a`)**: Positive confirmations.
 
 ## 2. Color Tokens
 

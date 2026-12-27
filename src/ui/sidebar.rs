@@ -1,70 +1,125 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use std::collections::{HashMap, HashSet};
+
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::assets::{
-    ICON_ALERT, ICON_BROKEN_LINK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_FILE,
-    ICON_FILE_TEXT, ICON_FOLDER, ICON_FOLDER_OPEN, ICON_TAG,
+    ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_FILE, ICON_FILE_TEXT, ICON_FIT,
+    ICON_FOLDER, ICON_FOLDER_OPEN, ICON_TAG,
 };
 use crate::theme::Theme;
-use crate::ui::app::{QuickFilter, RustidianApp, Selection, ViewMode};
-use crate::ui::primitives::{icon, section_heading, status_dot};
+use crate::ui::app::{QuickFilter, RustidianApp, SIDEBAR_FOLDER_PAGE_STEP, Selection, ViewMode};
+use crate::ui::primitives::{filter_pill, icon, status_dot};
+use crate::vault::search::fuzzy_score;
+
+/// Max visual indent depth so deeply nested folders (`a/b/c/d/e/f/file.rs`) never clip names.
+const MAX_INDENT_DEPTH: usize = 5;
 
 impl RustidianApp {
+    /// Bounded, hierarchical Explorer left rail inspired by `giay-ui`'s `hang-hoa` edge-case handling:
+    /// - Sticky quick-filter input + one-click `Clear` when any filter is active.
+    /// - Unified collapsible Folder + File tree (no duplicate flat file dump).
+    /// - Large vaults default subfolders collapsed; crowded folders paginate at 20 files with `Show more`.
+    /// - Clamped visual indentation for deeply nested directories.
+    /// - Per-folder & per-file hierarchy color dots matching the Force Graph and Inspector.
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.sidebar_query.trim();
+        let filtering = !query.is_empty();
         let broken_total = self.vault.total_broken_links();
         let orphan_total = self.vault.orphan_count();
 
-        // Build visible folders respecting collapsed parent folders
-        let visible_folders: Vec<_> = self
-            .vault
-            .folders
-            .iter()
-            .filter(|folder| {
-                if folder.parent.is_empty() {
-                    return true;
+        // Group child folders and direct files by parent folder path
+        let mut child_folders: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, folder) in self.vault.folders.iter().enumerate() {
+            child_folders
+                .entry(folder.parent.as_str())
+                .or_default()
+                .push(idx);
+        }
+
+        let mut direct_files: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut matching_folders: HashSet<String> = HashSet::new();
+
+        for file in &self.vault.files {
+            if let Some(tag) = &self.tag_filter {
+                if !file.tags.iter().any(|t| t == tag) {
+                    continue;
                 }
-                // Hide if any ancestor is collapsed
-                let mut cur = folder.parent.as_str();
-                while !cur.is_empty() {
-                    if self.collapsed_folders.contains(cur) {
-                        return false;
+            }
+            match self.quick_filter {
+                QuickFilter::All => {}
+                QuickFilter::Markdown => {
+                    if !file.is_markdown {
+                        continue;
                     }
+                }
+                QuickFilter::BrokenLinks => {
+                    if file.broken_link_count() == 0 {
+                        continue;
+                    }
+                }
+                QuickFilter::Orphans => {
+                    if file.resolved_link_count() > 0 || !file.backlinks.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            if filtering {
+                let hay = format!("{} {} {}", file.name, file.title, file.rel_path);
+                if fuzzy_score(&hay, query).is_none() {
+                    continue;
+                }
+                // Auto-reveal every ancestor folder of matching files
+                let mut cur = file.folder.as_str();
+                while !cur.is_empty() {
+                    matching_folders.insert(cur.to_string());
                     cur = match cur.rfind('/') {
                         Some(idx) => &cur[..idx],
                         None => "",
                     };
                 }
-                true
-            })
-            .cloned()
-            .collect();
+            }
+            direct_files
+                .entry(file.folder.as_str())
+                .or_default()
+                .push(file.id);
+        }
 
-        // Files in active folder (or vault root / all filtered)
-        let scoped_files: Vec<_> = self
-            .vault
-            .files
-            .iter()
-            .filter(|f| {
-                if let Some(folder) = &self.folder_filter {
-                    let prefix = format!("{folder}/");
-                    f.folder == *folder || f.folder.starts_with(&prefix)
-                } else {
-                    true
+        if filtering {
+            for folder in &self.vault.folders {
+                if fuzzy_score(&folder.rel_path, query).is_some() {
+                    let mut cur = folder.rel_path.as_str();
+                    while !cur.is_empty() {
+                        matching_folders.insert(cur.to_string());
+                        cur = match cur.rfind('/') {
+                            Some(idx) => &cur[..idx],
+                            None => "",
+                        };
+                    }
                 }
-            })
-            .take(60)
-            .cloned()
-            .collect();
+            }
+        }
 
+        // Build unified tree rows recursively (bounded by expanded state + per-folder page limits)
+        let mut tree_rows: Vec<AnyElement> = Vec::new();
+        self.push_folder_children(
+            "",
+            0,
+            filtering,
+            &child_folders,
+            &direct_files,
+            &matching_folders,
+            &mut tree_rows,
+            cx,
+        );
+
+        let any_expanded = !self.expanded_folders.is_empty();
+        let active_filter = self.has_active_filters();
         let tags: Vec<(String, usize)> = self
             .vault
             .tags
             .iter()
-            .map(|(t, files)| (t.clone(), files.len()))
+            .map(|(t, ids)| (t.clone(), ids.len()))
             .collect();
-
-        let all_active = self.folder_filter.is_none()
-            && self.tag_filter.is_none()
-            && self.quick_filter == QuickFilter::All;
 
         div()
             .w(px(self.sidebar_width))
@@ -73,264 +128,322 @@ impl RustidianApp {
             .flex()
             .flex_col()
             .bg(Theme::surface())
-            // Scrollable sidebar body
+            // 1. Sticky filter input + smart filter pills (never scrolls away!)
             .child(
                 div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(8.))
-                    .py(px(8.))
+                    .flex_shrink_0()
+                    .p(px(8.))
+                    .border_b_1()
+                    .border_color(Theme::hairline())
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    // 1. Quick Smart Views
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(section_heading("Vault", None))
+                            .items_center()
+                            .gap(px(4.))
+                            .child(div().flex_1().min_w_0().child(self.sidebar_filter_input.clone()))
+                            .when(!self.sidebar_query.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .id("sidebar-clear-q")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(24.))
+                                        .rounded(px(Theme::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Theme::hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sidebar_query.clear();
+                                            this.sidebar_filter_input
+                                                .update(cx, |inp, cx| inp.clear(window, cx));
+                                            cx.notify();
+                                        }))
+                                        .child(icon(ICON_CLOSE, 13.0, Theme::ink_muted())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
                             .child(
-                                sidebar_row(
-                                    "nav-all-files",
-                                    ICON_FOLDER_OPEN,
-                                    "All Files",
-                                    Some(self.vault.files.len().to_string()),
-                                    all_active,
-                                    false,
+                                filter_pill(
+                                    "side-qf-all",
+                                    "All",
+                                    self.quick_filter == QuickFilter::All,
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.folder_filter = None;
-                                    this.tag_filter = None;
                                     this.quick_filter = QuickFilter::All;
-                                    this.rebuild_graph(cx);
-                                })),
-                            )
-                            .child(
-                                sidebar_row(
-                                    "nav-broken",
-                                    ICON_BROKEN_LINK,
-                                    "Unresolved Links",
-                                    Some(broken_total.to_string()),
-                                    self.quick_filter == QuickFilter::BrokenLinks,
-                                    broken_total > 0,
-                                    broken_total > 0,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.quick_filter = if this.quick_filter == QuickFilter::BrokenLinks {
-                                        QuickFilter::All
-                                    } else {
-                                        QuickFilter::BrokenLinks
-                                    };
-                                    if this.quick_filter == QuickFilter::BrokenLinks
-                                        && this.view_mode == ViewMode::Graph
-                                    {
-                                        this.view_mode = ViewMode::Split;
-                                    }
                                     cx.notify();
                                 })),
                             )
+                            .when(broken_total > 0, |this| {
+                                this.child(
+                                    filter_pill(
+                                        "side-qf-broken",
+                                        format!("Broken ({broken_total})"),
+                                        self.quick_filter == QuickFilter::BrokenLinks,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quick_filter =
+                                            if this.quick_filter == QuickFilter::BrokenLinks {
+                                                QuickFilter::All
+                                            } else {
+                                                QuickFilter::BrokenLinks
+                                            };
+                                        if this.quick_filter == QuickFilter::BrokenLinks
+                                            && this.view_mode == ViewMode::Graph
+                                        {
+                                            this.view_mode = ViewMode::Split;
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            })
                             .child(
-                                sidebar_row(
-                                    "nav-orphans",
-                                    ICON_ALERT,
-                                    "Orphan Files",
-                                    Some(orphan_total.to_string()),
+                                filter_pill(
+                                    "side-qf-orphans",
+                                    format!("Orphans ({orphan_total})"),
                                     self.quick_filter == QuickFilter::Orphans,
-                                    false,
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.quick_filter = if this.quick_filter == QuickFilter::Orphans {
-                                        QuickFilter::All
-                                    } else {
-                                        QuickFilter::Orphans
-                                    };
+                                    this.quick_filter =
+                                        if this.quick_filter == QuickFilter::Orphans {
+                                            QuickFilter::All
+                                        } else {
+                                            QuickFilter::Orphans
+                                        };
                                     cx.notify();
                                 })),
                             ),
                     )
-                    // 2. Real Directory Tree
+                    // Active filter summary strip with 1-click Clear (inspired by `hang-hoa` `Bỏ lọc`)
+                    .when(active_filter, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(4.))
+                                .pt(px(2.))
+                                .text_size(px(11.))
+                                .text_color(Theme::ink_muted())
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(self.active_filter_summary()),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-reset-filters")
+                                        .flex_shrink_0()
+                                        .pl(px(8.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Theme::ink())
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(Theme::ballpoint_blue()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_all_filters(window, cx);
+                                        }))
+                                        .child("Clear"),
+                                ),
+                        )
+                    }),
+            )
+            // 2. Explorer Header with Collapse / Expand All
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::ink_muted())
+                    .child("EXPLORER")
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(section_heading("Folders", Some(self.vault.folders.len())))
-                            .children(visible_folders.into_iter().map(|folder| {
-                                let is_active = self.folder_filter.as_deref() == Some(folder.rel_path.as_str());
-                                let is_collapsed = self.collapsed_folders.contains(&folder.rel_path);
-                                let has_children = self
-                                    .vault
-                                    .folders
-                                    .iter()
-                                    .any(|f| f.parent == folder.rel_path);
-                                let indent = (folder.depth as f32) * 14.0;
-                                let rel_for_toggle = folder.rel_path.clone();
-                                let rel_for_select = folder.rel_path.clone();
-
-                                div()
-                                    .id(SharedString::from(format!("folder-row-{}", folder.rel_path)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .h(px(Theme::ROW_H))
-                                    .pl(px(6. + indent))
-                                    .pr(px(8.))
-                                    .rounded(px(Theme::RADIUS_SM))
-                                    .cursor_pointer()
-                                    .bg(if is_active { Theme::selected() } else { gpui::rgba(0) })
-                                    .hover(|s| {
-                                        if is_active {
-                                            s
-                                        } else {
-                                            s.bg(Theme::hover())
+                            .id("sidebar-toggle-expand-all")
+                            .cursor_pointer()
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|s| s.text_color(Theme::ink()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if any_expanded {
+                                    this.expanded_folders.clear();
+                                    this.root_files_expanded = false;
+                                } else {
+                                    for f in &this.vault.folders {
+                                        if f.depth <= 1 {
+                                            this.expanded_folders.insert(f.rel_path.clone());
                                         }
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.folder_filter.as_deref() == Some(rel_for_select.as_str()) {
-                                            this.folder_filter = None;
-                                        } else {
-                                            this.folder_filter = Some(rel_for_select.clone());
-                                        }
-                                        this.rebuild_graph(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "folder-chev-{}",
-                                                folder.rel_path
-                                            )))
-                                            .w(px(14.))
-                                            .h(px(14.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(has_children, |this| {
-                                                this.on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !this.collapsed_folders.remove(&rel_for_toggle) {
-                                                        this.collapsed_folders.insert(rel_for_toggle.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
+                                    }
+                                    this.root_files_expanded = true;
+                                }
+                                cx.notify();
+                            }))
+                            .child(if any_expanded { "Collapse" } else { "Expand" }),
+                    ),
+            )
+            // 3. Scrollable Unified Hierarchy Tree + Compact Collapsible Tags
+            .child(
+                div()
+                    .id("sidebar-tree-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .when(tree_rows.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .p(px(14.))
+                                .text_size(px(Theme::TEXT_SM))
+                                .text_color(Theme::ink_muted())
+                                .child("No matching files or folders."),
+                        )
+                    })
+                    .children(tree_rows)
+                    // Compact collapsible Tags section at bottom of scroll
+                    .when(!tags.is_empty(), |this| {
+                        let expanded = self.tags_expanded;
+                        this.child(
+                            div()
+                                .mt(px(10.))
+                                .pt(px(8.))
+                                .border_t_1()
+                                .border_color(Theme::hairline())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("sidebar-tags-toggle")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .rounded(px(Theme::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Theme::hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tags_expanded = !this.tags_expanded;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Theme::ink_muted())
                                                 .child(icon(
-                                                    if is_collapsed {
-                                                        ICON_CHEVRON_RIGHT
-                                                    } else {
+                                                    if expanded {
                                                         ICON_CHEVRON_DOWN
+                                                    } else {
+                                                        ICON_CHEVRON_RIGHT
                                                     },
                                                     12.0,
                                                     Theme::ink_muted(),
                                                 ))
-                                            }),
-                                    )
-                                    .child(icon(
-                                        if is_active { ICON_FOLDER_OPEN } else { ICON_FOLDER },
-                                        15.0,
-                                        if is_active { Theme::ink() } else { Theme::ink_muted() },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .font_weight(if is_active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(Theme::ink())
-                                            .child(folder.name),
-                                    )
-                                    .when(folder.broken_link_count > 0, |this| {
-                                        this.child(status_dot(Theme::stamp_red()))
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family(Theme::font_mono())
-                                            .text_size(px(11.))
-                                            .text_color(Theme::ink_muted())
-                                            .child(folder.total_file_count.to_string()),
-                                    )
-                            })),
-                    )
-                    // 3. Files in Active Scope
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(section_heading(
-                                if self.folder_filter.is_some() {
-                                    "Files in Folder"
-                                } else {
-                                    "Files"
-                                },
-                                Some(scoped_files.len()),
-                            ))
-                            .children(scoped_files.into_iter().map(|file| {
-                                let selected = matches!(self.selection, Selection::File(id) if id == file.id);
-                                let has_broken = file.broken_link_count() > 0;
-                                let fid = file.id;
-                                sidebar_row(
-                                    SharedString::from(format!("side-file-{}", file.id)),
-                                    if file.is_markdown { ICON_FILE_TEXT } else { ICON_FILE },
-                                    file.name.clone(),
-                                    if file.backlinks.is_empty() {
-                                        None
-                                    } else {
-                                        Some(file.backlinks.len().to_string())
-                                    },
-                                    selected,
-                                    has_broken,
-                                    false,
+                                                .child("TAGS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(Theme::font_mono())
+                                                .text_size(px(11.))
+                                                .text_color(Theme::ink_subtle())
+                                                .child(tags.len().to_string()),
+                                        ),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_file(fid, cx);
-                                }))
-                            })),
-                    )
-                    // 4. Tags
-                    .when(!tags.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(section_heading("Tags", Some(tags.len())))
-                                .children(tags.into_iter().map(|(tag, count)| {
-                                    let active = self.tag_filter.as_deref() == Some(tag.as_str());
-                                    let tag_click = tag.clone();
-                                    sidebar_row(
-                                        SharedString::from(format!("side-tag-{tag}")),
-                                        ICON_TAG,
-                                        tag,
-                                        Some(count.to_string()),
-                                        active,
-                                        false,
-                                        false,
+                                .when(expanded, |section| {
+                                    section.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.))
+                                            .px(px(6.))
+                                            .children(tags.into_iter().map(|(tag, count)| {
+                                                let active = self.tag_filter.as_deref()
+                                                    == Some(tag.as_str());
+                                                let tag_click = tag.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "side-tag-{tag}"
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .h(px(22.))
+                                                    .px(px(7.))
+                                                    .rounded(px(5.))
+                                                    .bg(if active {
+                                                        Theme::ink()
+                                                    } else {
+                                                        Theme::track()
+                                                    })
+                                                    .text_color(if active {
+                                                        Theme::paper()
+                                                    } else {
+                                                        Theme::ink()
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        if active {
+                                                            s
+                                                        } else {
+                                                            s.bg(Theme::hover())
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.tag_filter.as_deref()
+                                                            == Some(tag_click.as_str())
+                                                        {
+                                                            this.tag_filter = None;
+                                                        } else {
+                                                            this.tag_filter =
+                                                                Some(tag_click.clone());
+                                                        }
+                                                        this.rebuild_graph(cx);
+                                                    }))
+                                                    .child(icon(
+                                                        ICON_TAG,
+                                                        11.0,
+                                                        if active {
+                                                            Theme::paper()
+                                                        } else {
+                                                            Theme::ink_muted()
+                                                        },
+                                                    ))
+                                                    .child(format!("{tag} {count}"))
+                                            })),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.tag_filter.as_deref() == Some(tag_click.as_str()) {
-                                            this.tag_filter = None;
-                                        } else {
-                                            this.tag_filter = Some(tag_click.clone());
-                                        }
-                                        this.rebuild_graph(cx);
-                                    }))
-                                })),
+                                }),
                         )
                     }),
             )
-            // Quiet footer summary (1px top hairline)
+            // 4. Quiet footer summary
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -341,68 +454,408 @@ impl RustidianApp {
                     .font_family(Theme::font_mono())
                     .text_size(px(11.))
                     .text_color(Theme::ink_muted())
-                    .child(format!("{} links", self.vault.total_wikilinks()))
+                    .child(format!(
+                        "{} folders · {} files",
+                        self.vault.folders.len(),
+                        self.vault.files.len()
+                    ))
                     .child(crate::vault::format_bytes(self.vault.total_bytes)),
             )
     }
-}
 
-fn sidebar_row(
-    id: impl Into<gpui::ElementId>,
-    icon_path: &'static str,
-    label: impl Into<SharedString>,
-    trailing: Option<String>,
-    active: bool,
-    red_dot: bool,
-    red_text: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if red_text {
-        Theme::stamp_red()
-    } else if active {
-        Theme::ink()
-    } else {
-        Theme::ink_muted()
-    };
+    #[allow(clippy::too_many_arguments)]
+    fn push_folder_children(
+        &self,
+        parent: &str,
+        depth: usize,
+        filtering: bool,
+        child_folders: &HashMap<&str, Vec<usize>>,
+        direct_files: &HashMap<&str, Vec<usize>>,
+        matching_folders: &HashSet<String>,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let indent = (depth.min(MAX_INDENT_DEPTH) as f32) * 12.0;
 
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .h(px(Theme::ROW_H))
-        .px(px(8.))
-        .rounded(px(Theme::RADIUS_SM))
-        .cursor_pointer()
-        .bg(if active { Theme::selected() } else { gpui::rgba(0) })
-        .hover(move |s| if active { s } else { s.bg(Theme::hover()) })
-        .child(icon(icon_path, 15.0, icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_color(if red_text { Theme::stamp_red() } else { Theme::ink() })
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .child(label.into()),
-        )
-        .when(red_dot, |this| this.child(status_dot(Theme::stamp_red())))
-        .when_some(trailing, |this, count| {
-            this.child(
-                div()
-                    .font_family(Theme::font_mono())
-                    .text_size(px(11.))
-                    .text_color(if red_text {
-                        Theme::stamp_red()
-                    } else {
-                        Theme::ink_muted()
-                    })
-                    .child(count),
-            )
-        })
+        // 1. Subfolders first (alphabetical, bounded by expansion)
+        if let Some(folder_indices) = child_folders.get(parent) {
+            for &fidx in folder_indices {
+                let folder = &self.vault.folders[fidx];
+                if filtering && !matching_folders.contains(&folder.rel_path) {
+                    continue;
+                }
+                if self.tag_filter.is_some() || self.quick_filter != QuickFilter::All {
+                    if !self.folder_has_any_visible_file(
+                        &folder.rel_path,
+                        child_folders,
+                        direct_files,
+                    ) {
+                        continue;
+                    }
+                }
+
+                let is_expanded = filtering || self.expanded_folders.contains(&folder.rel_path);
+                let is_scoped = self.folder_filter.as_deref() == Some(folder.rel_path.as_str());
+                let is_selected = matches!(
+                    &self.selection,
+                    Selection::Folder(sel) if sel == &folder.rel_path
+                );
+                let color = self.colors.resolve_folder(&self.vault, &folder.rel_path);
+
+                let rel_toggle = folder.rel_path.clone();
+                let rel_scope = folder.rel_path.clone();
+                let rel_select = folder.rel_path.clone();
+
+                out.push(
+                    div()
+                        .id(SharedString::from(format!("tree-dir-{}", folder.rel_path)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(Theme::ROW_H))
+                        .pl(px(4. + indent))
+                        .pr(px(6.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .bg(if is_selected || is_scoped {
+                            Theme::selected()
+                        } else {
+                            gpui::rgba(0)
+                        })
+                        .hover(move |s| {
+                            if is_selected || is_scoped {
+                                s
+                            } else {
+                                s.bg(Theme::hover())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_folders.remove(&rel_toggle) {
+                                this.expanded_folders.insert(rel_toggle.clone());
+                            }
+                            this.select_folder(rel_select.clone(), cx);
+                        }))
+                        // Chevron
+                        .child(icon(
+                            if is_expanded {
+                                ICON_CHEVRON_DOWN
+                            } else {
+                                ICON_CHEVRON_RIGHT
+                            },
+                            12.0,
+                            Theme::ink_muted(),
+                        ))
+                        // Hierarchy color bar (3px vertical pill matching Perplexity/Google branch hue)
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h(px(14.))
+                                .rounded(px(1.5))
+                                .flex_shrink_0()
+                                .bg(color.accent),
+                        )
+                        // Folder icon tinted subtly by branch
+                        .child(icon(
+                            if is_expanded {
+                                ICON_FOLDER_OPEN
+                            } else {
+                                ICON_FOLDER
+                            },
+                            15.0,
+                            color.accent,
+                        ))
+                        // Folder name
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_weight(if is_selected || is_scoped {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(Theme::ink())
+                                .child(folder.name.clone()),
+                        )
+                        .when(folder.broken_link_count > 0, |this| {
+                            this.child(status_dot(Theme::stamp_red()))
+                        })
+                        // Quick scope-graph button on folder row
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "tree-scope-{}",
+                                    folder.rel_path
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(20.))
+                                .rounded(px(4.))
+                                .bg(if is_scoped { color.tint } else { gpui::rgba(0) })
+                                .hover(|s| s.bg(Theme::track()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.folder_filter.as_deref() == Some(rel_scope.as_str()) {
+                                        this.folder_filter = None;
+                                    } else {
+                                        this.folder_filter = Some(rel_scope.clone());
+                                    }
+                                    this.rebuild_graph(cx);
+                                }))
+                                .child(icon(
+                                    ICON_FIT,
+                                    12.0,
+                                    if is_scoped {
+                                        color.accent
+                                    } else {
+                                        Theme::ink_subtle()
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(Theme::font_mono())
+                                .text_size(px(11.))
+                                .text_color(Theme::ink_muted())
+                                .child(folder.total_file_count.to_string()),
+                        )
+                        .into_any_element(),
+                );
+
+                if is_expanded {
+                    self.push_folder_children(
+                        &folder.rel_path,
+                        depth + 1,
+                        filtering,
+                        child_folders,
+                        direct_files,
+                        matching_folders,
+                        out,
+                        cx,
+                    );
+                }
+            }
+        }
+
+        // 2. Direct files inside this folder (with STEP = 20 pagination so huge folders stay tidy!)
+        if let Some(file_ids) = direct_files.get(parent) {
+            // For vault root (`parent == ""`), when there are subfolders, make root files collapsible too
+            let has_folders_at_root = parent.is_empty() && !self.vault.folders.is_empty();
+            if has_folders_at_root && !filtering {
+                let expanded = self.root_files_expanded;
+                out.push(
+                    div()
+                        .id("tree-root-files-hdr")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(26.))
+                        .mt(px(4.))
+                        .px(px(6.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.root_files_expanded = !this.root_files_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::ink_muted())
+                                .child(icon(
+                                    if expanded {
+                                        ICON_CHEVRON_DOWN
+                                    } else {
+                                        ICON_CHEVRON_RIGHT
+                                    },
+                                    12.0,
+                                    Theme::ink_muted(),
+                                ))
+                                .child("ROOT FILES"),
+                        )
+                        .child(
+                            div()
+                                .font_family(Theme::font_mono())
+                                .text_size(px(11.))
+                                .text_color(Theme::ink_subtle())
+                                .child(file_ids.len().to_string()),
+                        )
+                        .into_any_element(),
+                );
+                if !expanded {
+                    return;
+                }
+            }
+
+            let limit = self
+                .folder_file_limits
+                .get(parent)
+                .copied()
+                .unwrap_or(SIDEBAR_FOLDER_PAGE_STEP);
+            let shown_count = file_ids.len().min(limit);
+            let file_indent = if has_folders_at_root { 12.0 } else { indent + 12.0 };
+
+            for &fid in &file_ids[..shown_count] {
+                let file = &self.vault.files[fid];
+                let selected = matches!(self.selection, Selection::File(id) if id == fid);
+                let has_broken = file.broken_link_count() > 0;
+                let color = self
+                    .colors
+                    .resolve_file(&self.vault, &file.rel_path, &file.folder);
+
+                out.push(
+                    div()
+                        .id(SharedString::from(format!("tree-file-{fid}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(Theme::ROW_H))
+                        .pl(px(4. + file_indent))
+                        .pr(px(8.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            Theme::selected()
+                        } else {
+                            gpui::rgba(0)
+                        })
+                        .hover(move |s| if selected { s } else { s.bg(Theme::hover()) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_file(fid, cx);
+                        }))
+                        // Crisp square paper color dot matching the node color in the graph
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .flex_shrink_0()
+                                .bg(color.tint)
+                                .border_1()
+                                .border_color(color.accent),
+                        )
+                        .child(icon(
+                            if file.is_markdown {
+                                ICON_FILE_TEXT
+                            } else {
+                                ICON_FILE
+                            },
+                            14.0,
+                            if selected {
+                                Theme::ink()
+                            } else {
+                                Theme::ink_muted()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(Theme::ink())
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(file.name.clone()),
+                        )
+                        .when(has_broken, |this| {
+                            this.child(status_dot(Theme::stamp_red()))
+                        })
+                        .when(!file.backlinks.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .font_family(Theme::font_mono())
+                                    .text_size(px(11.))
+                                    .text_color(Theme::ink_subtle())
+                                    .child(file.backlinks.len().to_string()),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            // Progressive disclosure button (like `giay-ui` `hang-hoa`: `Xem thêm 20 món`)
+            let remaining = file_ids.len().saturating_sub(shown_count);
+            if remaining > 0 {
+                let next_step = remaining.min(SIDEBAR_FOLDER_PAGE_STEP);
+                let parent_key = parent.to_string();
+                let next_limit = limit + SIDEBAR_FOLDER_PAGE_STEP;
+                out.push(
+                    div()
+                        .id(SharedString::from(format!("tree-more-{parent}")))
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .pl(px(16. + file_indent))
+                        .pr(px(8.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Theme::ink_muted())
+                        .hover(|s| s.bg(Theme::hover()).text_color(Theme::ink()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.folder_file_limits.insert(parent_key.clone(), next_limit);
+                            cx.notify();
+                        }))
+                        .child(format!("Show {next_step} more ({remaining} left)"))
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    fn folder_has_any_visible_file(
+        &self,
+        folder_rel: &str,
+        child_folders: &HashMap<&str, Vec<usize>>,
+        direct_files: &HashMap<&str, Vec<usize>>,
+    ) -> bool {
+        if direct_files
+            .get(folder_rel)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return true;
+        }
+        if let Some(children) = child_folders.get(folder_rel) {
+            for &cidx in children {
+                let sub = &self.vault.folders[cidx].rel_path;
+                if self.folder_has_any_visible_file(sub, child_folders, direct_files) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn active_filter_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(f) = &self.folder_filter {
+            parts.push(format!("scope:{f}"));
+        }
+        if let Some(t) = &self.tag_filter {
+            parts.push(format!("#{t}"));
+        }
+        match self.quick_filter {
+            QuickFilter::All => {}
+            QuickFilter::Markdown => parts.push("md".into()),
+            QuickFilter::BrokenLinks => parts.push("broken".into()),
+            QuickFilter::Orphans => parts.push("orphans".into()),
+        }
+        if !self.sidebar_query.trim().is_empty() {
+            parts.push(format!("\"{}\"", self.sidebar_query.trim()));
+        }
+        parts.join(" · ")
+    }
 }

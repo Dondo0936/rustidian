@@ -5,6 +5,7 @@ use gpui::{
 };
 
 use crate::assets::{ICON_FIT, ICON_REFRESH};
+use crate::colors::{ResolvedColor, with_alpha};
 use crate::graph::{EdgeKind, NodeKind};
 use crate::theme::Theme;
 use crate::ui::app::{DragMode, RustidianApp, Selection};
@@ -18,11 +19,31 @@ impl RustidianApp {
 
         let selected_node = match &self.selection {
             Selection::File(fid) => self.graph.node_for_file(*fid),
+            Selection::Folder(folder_rel) => self.graph.nodes.iter().position(|n| {
+                matches!(&n.kind, NodeKind::Folder { rel_path, .. } if rel_path == folder_rel)
+            }),
             Selection::Unresolved(key) => self.graph.nodes.iter().position(|n| {
                 matches!(&n.kind, NodeKind::Unresolved { key: k } if k == key)
             }),
             Selection::None => None,
         };
+
+        // Pre-resolve every node's hierarchy/custom color once per frame
+        let node_colors: Vec<Option<ResolvedColor>> = graph_snapshot
+            .nodes
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::File { file_id, .. } => self
+                    .vault
+                    .files
+                    .get(*file_id)
+                    .map(|f| self.colors.resolve_file(&self.vault, &f.rel_path, &f.folder)),
+                NodeKind::Folder { rel_path, .. } => {
+                    Some(self.colors.resolve_folder(&self.vault, rel_path))
+                }
+                NodeKind::Tag { .. } | NodeKind::Unresolved { .. } => None,
+            })
+            .collect();
 
         let spotlight = hovered.or(selected_node);
         let options = self.graph.options;
@@ -139,7 +160,7 @@ impl RustidianApp {
                             return;
                         }
 
-                        // 1. Subtle architect dot grid in world space so spatial pan/zoom feels physical
+                        // 1. Quiet architect dot grid in world space
                         let step_world = if graph_snapshot.zoom < 0.5 { 80.0 } else { 40.0 };
                         let (w_left, w_top) = graph_snapshot.screen_to_world(0.0, 0.0, w, h);
                         let (w_right, w_bottom) = graph_snapshot.screen_to_world(w, h, w, h);
@@ -177,12 +198,11 @@ impl RustidianApp {
                             .map(|n| graph_snapshot.world_to_screen(n.x, n.y, w, h))
                             .collect();
 
-                        // 2. Paint edges (solid settled vs dashed unresolved/tag)
+                        // 2. Paint edges (tinted softly by hierarchy branch, solid vs dashed)
                         for edge in &graph_snapshot.edges {
                             let (sx1, sy1) = screen_pts[edge.source];
                             let (sx2, sy2) = screen_pts[edge.target];
 
-                            // Skip edges completely outside viewport
                             if (sx1 < -60.0 && sx2 < -60.0)
                                 || (sx1 > w + 60.0 && sx2 > w + 60.0)
                                 || (sy1 < -60.0 && sy2 < -60.0)
@@ -195,30 +215,37 @@ impl RustidianApp {
                                 edge.source == sp || edge.target == sp
                             });
                             let dimmed = spotlight.is_some() && !touches_spotlight;
+                            let branch_color = node_colors[edge.target].or(node_colors[edge.source]);
 
                             let (stroke_w, color, dashed) = match edge.kind {
-                                EdgeKind::FolderContains => (
-                                    1.0,
-                                    if touches_spotlight {
-                                        rgb(0x9aa0a8)
+                                EdgeKind::FolderContains => {
+                                    let c = if let Some(bc) = branch_color {
+                                        if touches_spotlight {
+                                            bc.accent
+                                        } else if dimmed {
+                                            with_alpha(bc.hex, 0x22)
+                                        } else {
+                                            bc.edge
+                                        }
                                     } else if dimmed {
                                         rgb(0xeeeff2)
                                     } else {
                                         rgb(0xdde0e5)
-                                    },
-                                    false,
-                                ),
-                                EdgeKind::WikiLink => (
-                                    if touches_spotlight { 1.8 } else { 1.15 },
-                                    if touches_spotlight {
-                                        Theme::ballpoint_blue()
+                                    };
+                                    (if touches_spotlight { 1.5 } else { 1.0 }, c, false)
+                                }
+                                EdgeKind::WikiLink => {
+                                    let c = if touches_spotlight {
+                                        branch_color
+                                            .map(|bc| bc.accent)
+                                            .unwrap_or_else(Theme::ballpoint_blue)
                                     } else if dimmed {
                                         rgb(0xe5e7eb)
                                     } else {
                                         rgb(0x6c7178)
-                                    },
-                                    false,
-                                ),
+                                    };
+                                    (if touches_spotlight { 1.9 } else { 1.2 }, c, false)
+                                }
                                 EdgeKind::BrokenLink => (
                                     if touches_spotlight { 1.8 } else { 1.25 },
                                     if dimmed {
@@ -255,7 +282,7 @@ impl RustidianApp {
                             }
                         }
 
-                        // 3. Paint nodes (square paper cards for notes, dashed red for unresolved, quiet hubs for folders/tags)
+                        // 3. Paint nodes with Perplexity/Google tonal hierarchy colors
                         let font = window.text_style().font();
                         for (idx, node) in graph_snapshot.nodes.iter().enumerate() {
                             let (sx, sy) = screen_pts[idx];
@@ -268,6 +295,7 @@ impl RustidianApp {
                             let is_neighbor = spotlight
                                 .is_some_and(|sp| graph_snapshot.are_neighbors(sp, idx));
                             let dimmed = spotlight.is_some() && !is_neighbor;
+                            let resolved_color = node_colors[idx];
 
                             let r = (node.radius * graph_snapshot.zoom.clamp(0.6, 1.45)).max(4.5);
                             let cx_pt = bounds.origin.x + px(sx);
@@ -278,16 +306,18 @@ impl RustidianApp {
                                 size(px(r * 2.0), px(r * 2.0)),
                             );
 
-                            // Selection / hover crisp outer ring
+                            // Soft branch aura for folder hubs & active selection ring
                             if is_selected || is_hovered {
-                                let ring_pad = 3.5;
+                                let ring_pad = 4.0;
                                 let ring_color = match node.kind {
-                                    NodeKind::Unresolved { .. } => rgba(0xb3122a28),
-                                    _ => rgba(0x2438c426),
+                                    NodeKind::Unresolved { .. } => rgba(0xb3122a2a),
+                                    _ => resolved_color
+                                        .map(|c| with_alpha(c.hex, 0x30))
+                                        .unwrap_or_else(|| rgba(0x2438c426)),
                                 };
                                 let ring_radius = match node.kind {
                                     NodeKind::Tag { .. } => px(r + ring_pad),
-                                    NodeKind::Folder { .. } => px(4.0),
+                                    NodeKind::Folder { .. } => px(5.0),
                                     _ => px(0.0), // Square paper stays square!
                                 };
                                 window.paint_quad(quad(
@@ -301,40 +331,66 @@ impl RustidianApp {
                                     gpui::transparent_black(),
                                     BorderStyle::Solid,
                                 ));
+                            } else if matches!(node.kind, NodeKind::Folder { .. }) && !dimmed {
+                                // Subtle ambient tonal halo on folder hubs
+                                if let Some(c) = resolved_color {
+                                    let halo_r = r + 5.5;
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(cx_pt - px(halo_r), cy_pt - px(halo_r)),
+                                            size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                                        ),
+                                        px(6.0),
+                                        c.halo,
+                                        px(0.),
+                                        gpui::transparent_black(),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
                             }
 
                             match &node.kind {
                                 NodeKind::File { is_markdown, .. } => {
+                                    let accent = resolved_color
+                                        .map(|c| c.accent)
+                                        .unwrap_or_else(Theme::ink);
+                                    let tint = resolved_color
+                                        .map(|c| c.tint)
+                                        .unwrap_or_else(Theme::paper);
+
                                     // Crisp paper drop shadow offset
                                     if !dimmed {
                                         window.paint_quad(quad(
                                             Bounds::new(
-                                                point(cx_pt - px(r) + px(1.5), cy_pt - px(r) + px(2.0)),
+                                                point(
+                                                    cx_pt - px(r) + px(1.5),
+                                                    cy_pt - px(r) + px(2.0),
+                                                ),
                                                 size(px(r * 2.0), px(r * 2.0)),
                                             ),
                                             px(0.),
-                                            rgba(0x00000018),
+                                            rgba(0x00000016),
                                             px(0.),
                                             gpui::transparent_black(),
                                             BorderStyle::Solid,
                                         ));
                                     }
 
-                                    let fill_color = if *is_markdown {
+                                    let fill_color = if dimmed {
                                         Theme::paper()
-                                    } else {
-                                        Theme::track()
-                                    };
-                                    let border_color = if is_selected {
-                                        Theme::ballpoint_blue()
-                                    } else if dimmed {
-                                        Theme::rule()
                                     } else if *is_markdown {
-                                        Theme::ink()
+                                        tint
                                     } else {
-                                        Theme::ink_muted()
+                                        Theme::paper()
                                     };
-                                    let border_w = if is_selected || is_hovered { 2.0 } else { 1.4 };
+                                    let border_color = if dimmed {
+                                        resolved_color
+                                            .map(|c| with_alpha(c.hex, 0x45))
+                                            .unwrap_or_else(Theme::rule)
+                                    } else {
+                                        accent
+                                    };
+                                    let border_w = if is_selected || is_hovered { 2.2 } else { 1.6 };
 
                                     window.paint_quad(quad(
                                         node_bounds,
@@ -344,6 +400,22 @@ impl RustidianApp {
                                         border_color,
                                         BorderStyle::Solid,
                                     ));
+
+                                    // Tiny inner corner dot on non-markdown files to distinguish from notes
+                                    if !*is_markdown && !dimmed {
+                                        let dot = (r * 0.36).max(2.0);
+                                        window.paint_quad(quad(
+                                            Bounds::new(
+                                                point(cx_pt - px(dot), cy_pt - px(dot)),
+                                                size(px(dot * 2.0), px(dot * 2.0)),
+                                            ),
+                                            px(0.),
+                                            accent,
+                                            px(0.),
+                                            gpui::transparent_black(),
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
 
                                     // Stamp red dot on top-right corner when note has broken links
                                     if node.broken_count > 0 && !dimmed {
@@ -361,29 +433,35 @@ impl RustidianApp {
                                     }
                                 }
                                 NodeKind::Folder { .. } => {
+                                    let accent = resolved_color
+                                        .map(|c| c.accent)
+                                        .unwrap_or_else(Theme::ink);
+                                    let tint = resolved_color
+                                        .map(|c| c.tint)
+                                        .unwrap_or_else(Theme::track);
                                     window.paint_quad(quad(
                                         node_bounds,
-                                        px(3.0),
-                                        if dimmed { Theme::surface() } else { Theme::track() },
-                                        px(1.2),
-                                        if is_selected || is_hovered {
-                                            Theme::ink()
-                                        } else if dimmed {
-                                            rgb(0xdcdfe4)
+                                        px(3.5),
+                                        if dimmed { Theme::surface() } else { tint },
+                                        px(if is_selected || is_hovered { 2.0 } else { 1.4 }),
+                                        if dimmed {
+                                            resolved_color
+                                                .map(|c| with_alpha(c.hex, 0x45))
+                                                .unwrap_or_else(Theme::rule)
                                         } else {
-                                            Theme::ink_muted()
+                                            accent
                                         },
                                         BorderStyle::Solid,
                                     ));
-                                    // Inner solid square core marking directory hub
+                                    // Inner solid square core tinted with branch accent
                                     let core = (r * 0.42).max(2.5);
                                     window.paint_quad(quad(
                                         Bounds::new(
                                             point(cx_pt - px(core), cy_pt - px(core)),
                                             size(px(core * 2.0), px(core * 2.0)),
                                         ),
-                                        px(0.),
-                                        if dimmed { Theme::rule() } else { Theme::ink() },
+                                        px(1.0),
+                                        if dimmed { Theme::rule() } else { accent },
                                         px(0.),
                                         gpui::transparent_black(),
                                         BorderStyle::Solid,
@@ -392,7 +470,7 @@ impl RustidianApp {
                                 NodeKind::Tag { .. } => {
                                     window.paint_quad(quad(
                                         node_bounds,
-                                        px(r), // Circle dot for #tag hub
+                                        px(r),
                                         if dimmed { Theme::surface() } else { Theme::track() },
                                         px(1.1),
                                         if is_selected || is_hovered {
@@ -406,7 +484,6 @@ impl RustidianApp {
                                     ));
                                 }
                                 NodeKind::Unresolved { .. } => {
-                                    // Dashed Stamp Red square paper (Giấy UI Rule #2 & #3!)
                                     window.paint_quad(quad(
                                         node_bounds,
                                         px(0.),
@@ -426,32 +503,41 @@ impl RustidianApp {
                                 }
                             }
 
-                            // 4. Crisp node labels (always shown for spotlighted nodes; shown above zoom 0.55 otherwise)
+                            // 4. Crisp node labels (folders always legible; files shown on zoom/focus/small vaults)
+                            let dense_graph = graph_snapshot.nodes.len() > 80;
                             let show_label = graph_snapshot.options.show_labels
                                 && (is_selected
                                     || is_hovered
                                     || (spotlight.is_some() && is_neighbor)
-                                    || graph_snapshot.zoom >= 0.55
-                                    || node.degree >= 4);
+                                    || matches!(node.kind, NodeKind::Folder { .. })
+                                    || (!dense_graph && graph_snapshot.zoom >= 0.5)
+                                    || (dense_graph && graph_snapshot.zoom >= 0.85)
+                                    || node.degree >= 6);
 
                             if show_label {
                                 let label_size: Pixels = px(if is_selected || is_hovered {
                                     12.0
+                                } else if matches!(node.kind, NodeKind::Folder { .. }) {
+                                    11.5
                                 } else {
                                     11.0
                                 });
                                 let label_color = if is_selected {
                                     match node.kind {
                                         NodeKind::Unresolved { .. } => Theme::stamp_red(),
-                                        _ => Theme::ballpoint_blue(),
+                                        _ => resolved_color
+                                            .map(|c| c.accent)
+                                            .unwrap_or_else(Theme::ballpoint_blue),
                                     }
                                 } else if dimmed {
                                     rgb(0xb4b8bf)
                                 } else {
                                     match node.kind {
                                         NodeKind::Unresolved { .. } => Theme::stamp_red(),
+                                        NodeKind::Folder { .. } => resolved_color
+                                            .map(|c| c.accent)
+                                            .unwrap_or_else(Theme::ink),
                                         NodeKind::Tag { .. } => Theme::ink_muted(),
-                                        NodeKind::Folder { .. } => Theme::ink_muted(),
                                         NodeKind::File { .. } => Theme::ink(),
                                     }
                                 };
@@ -471,7 +557,6 @@ impl RustidianApp {
                                 let text_x = cx_pt - shaped.width * 0.5;
                                 let text_y = cy_pt + px(r + 4.0);
 
-                                // Tiny white paper halo behind label so crossing edges never obscure text
                                 if !dimmed {
                                     window.paint_quad(quad(
                                         Bounds::new(
@@ -479,7 +564,7 @@ impl RustidianApp {
                                             size(shaped.width + px(6.), px(15.)),
                                         ),
                                         px(0.),
-                                        rgba(0xffffffd9),
+                                        rgba(0xffffffe4),
                                         px(0.),
                                         gpui::transparent_black(),
                                         BorderStyle::Solid,
@@ -500,7 +585,7 @@ impl RustidianApp {
                 )
                 .size_full(),
             )
-            // Top-left floating filter pills (Folders / Tags / Unresolved / Orphans / Labels)
+            // Top-left floating filter pills
             .child(
                 div()
                     .absolute()
@@ -557,42 +642,45 @@ impl RustidianApp {
                             })),
                     ),
             )
-            // Active scope chip (if filtered by Folder or #Tag)
-            .when(self.folder_filter.is_some() || self.tag_filter.is_some(), |this| {
-                let mut parts = Vec::new();
-                if let Some(f) = &self.folder_filter {
-                    parts.push(format!("folder:{f}"));
-                }
-                if let Some(t) = &self.tag_filter {
-                    parts.push(format!("#{t}"));
-                }
-                let text = parts.join("  ");
-                this.child(
-                    div()
-                        .id("graph-clear-scope")
-                        .absolute()
-                        .top(px(12.))
-                        .right(px(12.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded(px(Theme::RADIUS_CONTROL))
-                        .bg(Theme::ink())
-                        .text_color(Theme::paper())
-                        .text_size(px(Theme::TEXT_SM))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.folder_filter = None;
-                            this.tag_filter = None;
-                            this.rebuild_graph(cx);
-                        }))
-                        .child(text)
-                        .child("×"),
-                )
-            })
+            // Active scope chip
+            .when(
+                self.folder_filter.is_some() || self.tag_filter.is_some(),
+                |this| {
+                    let mut parts = Vec::new();
+                    if let Some(f) = &self.folder_filter {
+                        parts.push(format!("folder:{f}"));
+                    }
+                    if let Some(t) = &self.tag_filter {
+                        parts.push(format!("#{t}"));
+                    }
+                    let text = parts.join("  ");
+                    this.child(
+                        div()
+                            .id("graph-clear-scope")
+                            .absolute()
+                            .top(px(12.))
+                            .right(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(px(Theme::RADIUS_CONTROL))
+                            .bg(Theme::ink())
+                            .text_color(Theme::paper())
+                            .text_size(px(Theme::TEXT_SM))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.folder_filter = None;
+                                this.tag_filter = None;
+                                this.rebuild_graph(cx);
+                            }))
+                            .child(text)
+                            .child("×"),
+                    )
+                },
+            )
             // Bottom-left quiet legend & graph stats
             .child(
                 div()
@@ -619,11 +707,11 @@ impl RustidianApp {
                             .child(
                                 div()
                                     .size(px(8.))
-                                    .bg(Theme::paper())
+                                    .bg(rgb(0xe6f4f1))
                                     .border_1()
-                                    .border_color(Theme::ink()),
+                                    .border_color(rgb(0x0f766e)),
                             )
-                            .child("Note"),
+                            .child("Hierarchy Color"),
                     )
                     .child(
                         div()

@@ -1,25 +1,29 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgb};
 
 use crate::assets::{
-    ICON_BROKEN_LINK, ICON_EXTERNAL, ICON_FILE, ICON_FILE_TEXT, ICON_FIT, ICON_FOLDER_OPEN,
-    ICON_LINK, ICON_PLUS, ICON_TAG, ICON_TRASH,
+    ICON_BROKEN_LINK, ICON_CHECK, ICON_EXTERNAL, ICON_FILE, ICON_FILE_TEXT, ICON_FIT,
+    ICON_FOLDER_OPEN, ICON_LINK, ICON_PLUS, ICON_TAG, ICON_TRASH,
 };
+use crate::colors::{ColorSource, PICKER_SWATCHES, ResolvedColor, format_hex};
 use crate::theme::Theme;
-use crate::ui::app::{RustidianApp, Selection};
+use crate::ui::app::{CreateKind, RustidianApp, Selection};
 use crate::ui::primitives::{ButtonVariant, action_button, icon, section_heading};
 
 impl RustidianApp {
     /// Right square paper sheet (`0px` corners, pure `#ffffff` background).
-    /// Displays file metadata, outgoing `[[links]]` (unresolved rendered with dashed Stamp Red border
-    /// + one-click Create), backlinks, tags, and live paper document preview.
+    /// Supports File sheets (with individual color picker), Folder sheets (with cascading
+    /// branch color picker), Unresolved ghost sheets, and Vault Summary.
     pub(crate) fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.selection {
             Selection::File(fid) => {
-                if let Some(file) = self.vault.files.get(*fid) {
-                    self.render_file_sheet(file.id, cx).into_any_element()
+                if self.vault.files.get(*fid).is_some() {
+                    self.render_file_sheet(*fid, cx).into_any_element()
                 } else {
                     self.render_vault_summary_sheet(cx).into_any_element()
                 }
+            }
+            Selection::Folder(folder_rel) => {
+                self.render_folder_sheet(folder_rel, cx).into_any_element()
             }
             Selection::Unresolved(key) => self.render_unresolved_sheet(key, cx).into_any_element(),
             Selection::None => self.render_vault_summary_sheet(cx).into_any_element(),
@@ -37,6 +41,10 @@ impl RustidianApp {
 
     fn render_file_sheet(&self, file_id: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let file = &self.vault.files[file_id];
+        let color = self
+            .colors
+            .resolve_file(&self.vault, &file.rel_path, &file.folder);
+        let rel_path = file.rel_path.clone();
         let abs_open = file.abs_path.clone();
         let abs_reveal = file.abs_path.clone();
         let outgoing = file.outgoing_links.clone();
@@ -57,6 +65,8 @@ impl RustidianApp {
             .size_full()
             .flex()
             .flex_col()
+            // Subtle 3px paper top accent rule in the file's color
+            .child(div().h(px(3.)).w_full().flex_shrink_0().bg(color.accent))
             // Paper sheet header
             .child(
                 div()
@@ -72,15 +82,15 @@ impl RustidianApp {
                             .flex()
                             .items_start()
                             .gap(px(8.))
-                            .child(
-                                div()
-                                    .pt(px(2.))
-                                    .child(icon(
-                                        if file.is_markdown { ICON_FILE_TEXT } else { ICON_FILE },
-                                        16.0,
-                                        Theme::ink(),
-                                    )),
-                            )
+                            .child(div().pt(px(2.)).child(icon(
+                                if file.is_markdown {
+                                    ICON_FILE_TEXT
+                                } else {
+                                    ICON_FILE
+                                },
+                                16.0,
+                                color.accent,
+                            )))
                             .child(
                                 div()
                                     .flex_1()
@@ -119,7 +129,7 @@ impl RustidianApp {
                             })
                             .child(file.formatted_modified()),
                     )
-                    // Action buttons (rounded clickable controls)
+                    // Action buttons
                     .child(
                         div()
                             .flex()
@@ -184,6 +194,8 @@ impl RustidianApp {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
+                    // Individual editable color section
+                    .child(self.render_color_editor(rel_path, false, color, cx))
                     // Tags
                     .when(!tags.is_empty(), |this| {
                         this.child(
@@ -290,7 +302,6 @@ impl RustidianApp {
                                             )
                                             .into_any_element()
                                     } else {
-                                        // Unresolved link: dashed border + Stamp Red + Create button!
                                         let target_name = link.target.clone();
                                         let target_create = link.target.clone();
                                         div()
@@ -396,7 +407,7 @@ impl RustidianApp {
                                     )
                             })),
                     )
-                    // Square Paper Preview Card (`0px` corners!)
+                    // Square Paper Preview Card (`0px` corners)
                     .child(
                         div()
                             .flex()
@@ -469,6 +480,313 @@ impl RustidianApp {
             )
     }
 
+    fn render_folder_sheet(&self, folder_rel: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(folder) = self
+            .vault
+            .folders
+            .iter()
+            .find(|f| f.rel_path == folder_rel)
+            .cloned()
+        else {
+            return self.render_vault_summary_sheet(cx).into_any_element();
+        };
+
+        let color = self.colors.resolve_folder(&self.vault, &folder.rel_path);
+        let abs_dir = self.vault.root.join(&folder.rel_path);
+        let rel_scope = folder.rel_path.clone();
+        let is_scoped = self.folder_filter.as_deref() == Some(folder.rel_path.as_str());
+        let direct_files: Vec<(usize, String)> = self
+            .vault
+            .files
+            .iter()
+            .filter(|f| f.folder == folder.rel_path)
+            .take(30)
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().h(px(3.)).w_full().flex_shrink_0().bg(color.accent))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p(px(14.))
+                    .border_b_1()
+                    .border_color(Theme::hairline())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(ICON_FOLDER_OPEN, 16.0, color.accent))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .text_color(Theme::ink())
+                                    .child(folder.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(Theme::font_mono())
+                            .text_size(px(11.))
+                            .text_color(Theme::ink_muted())
+                            .child(format!(
+                                "{}/ · {} files · depth {}",
+                                folder.rel_path, folder.total_file_count, folder.depth
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .pt(px(2.))
+                            .child(
+                                action_button(
+                                    "folder-scope-btn",
+                                    if is_scoped { "Show All" } else { "Scope Graph" },
+                                    Some(ICON_FIT),
+                                    if is_scoped {
+                                        ButtonVariant::Ink
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.folder_filter.as_deref() == Some(rel_scope.as_str()) {
+                                        this.folder_filter = None;
+                                    } else {
+                                        this.folder_filter = Some(rel_scope.clone());
+                                    }
+                                    this.rebuild_graph(cx);
+                                })),
+                            )
+                            .child(
+                                action_button(
+                                    "folder-new-note",
+                                    "New Note",
+                                    Some(ICON_PLUS),
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_create_modal(CreateKind::Note, window, cx);
+                                })),
+                            )
+                            .child(
+                                action_button(
+                                    "folder-reveal",
+                                    "Reveal",
+                                    Some(ICON_FOLDER_OPEN),
+                                    ButtonVariant::Secondary,
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.reveal_path(&abs_dir);
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("folder-inspector-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    // Cascading Folder Color Picker
+                    .child(self.render_color_editor(folder.rel_path.clone(), true, color, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_heading(
+                                "Direct Files",
+                                Some(folder.direct_file_count),
+                            ))
+                            .when(direct_files.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .px(px(8.))
+                                        .text_size(px(Theme::TEXT_SM))
+                                        .text_color(Theme::ink_muted())
+                                        .child("Contains subfolders only."),
+                                )
+                            })
+                            .children(direct_files.into_iter().map(|(fid, name)| {
+                                let fcolor = self.colors.resolve_file(
+                                    &self.vault,
+                                    &self.vault.files[fid].rel_path,
+                                    &self.vault.files[fid].folder,
+                                );
+                                div()
+                                    .id(SharedString::from(format!("dir-insp-file-{fid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .h(px(Theme::ROW_H))
+                                    .px(px(8.))
+                                    .rounded(px(Theme::RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Theme::hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_file(fid, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .bg(fcolor.tint)
+                                            .border_1()
+                                            .border_color(fcolor.accent),
+                                    )
+                                    .child(name)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Reusable Perplexity / Google Tonal Color Picker for both individual files and folders.
+    fn render_color_editor(
+        &self,
+        target_rel: String,
+        is_folder: bool,
+        resolved: ResolvedColor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let source_label = match resolved.source {
+            ColorSource::CustomOverride => "Custom",
+            ColorSource::InheritedFolder => "Inherited",
+            ColorSource::HierarchyDefault => "Hierarchy",
+        };
+        let reset_target = target_rel.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .bg(Theme::surface())
+            .border_1()
+            .border_color(Theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .bg(resolved.tint)
+                                    .border_1()
+                                    .border_color(resolved.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(Theme::TEXT_SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::ink())
+                                    .child(if is_folder { "Branch Color" } else { "File Color" }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(Theme::font_mono())
+                                    .text_size(px(11.))
+                                    .text_color(Theme::ink_muted())
+                                    .child(format!("{} · {source_label}", format_hex(resolved.hex))),
+                            ),
+                    )
+                    .when(resolved.is_custom, |this| {
+                        this.child(
+                            div()
+                                .id("color-reset-btn")
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Theme::ink_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(Theme::ink()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_folder {
+                                        this.reset_folder_color_override(&reset_target, cx);
+                                    } else {
+                                        this.reset_file_color_override(&reset_target, cx);
+                                    }
+                                }))
+                                .child("Reset"),
+                        )
+                    }),
+            )
+            // 9 curated Perplexity + Google Material 3 light-mode swatches
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(PICKER_SWATCHES.iter().map(|swatch| {
+                        let active = resolved.hex == swatch.accent_hex;
+                        let target = target_rel.clone();
+                        let hex = swatch.accent_hex;
+                        div()
+                            .id(SharedString::from(format!("swatch-{}", swatch.id)))
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(rgb(swatch.accent_hex))
+                            .border_1()
+                            .border_color(if active { Theme::ink() } else { Theme::hairline() })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_folder {
+                                    this.set_folder_color_override(&target, hex, cx);
+                                } else {
+                                    this.set_file_color_override(&target, hex, cx);
+                                }
+                            }))
+                            .when(active, |el| el.child(icon(ICON_CHECK, 12.0, Theme::paper())))
+                    })),
+            )
+            // Custom hex input row (`#RRGGBB`)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().child(self.color_hex_input.clone()))
+                    .child(
+                        action_button("color-apply-hex", "Apply", None, ButtonVariant::Secondary)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let raw = this.color_hex_input.read(cx).text().to_string();
+                                this.apply_custom_hex_to_selection(&raw, window, cx);
+                            })),
+                    ),
+            )
+            .when(is_folder, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(Theme::ink_muted())
+                        .child("Subfolders & files step softly down this color unless overridden individually."),
+                )
+            })
+    }
+
     fn render_unresolved_sheet(&self, key: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let found = self.vault.unresolved.iter().find(|u| u.key == key).cloned();
         let Some(unresolved) = found else {
@@ -493,7 +811,6 @@ impl RustidianApp {
             .flex()
             .flex_col()
             .gap(px(14.))
-            // Dashed unfinished paper sheet (Giấy UI Rule #2 & #3!)
             .child(
                 div()
                     .p(px(14.))
@@ -589,8 +906,16 @@ impl RustidianApp {
                     .grid()
                     .grid_cols(2)
                     .gap(px(8.))
-                    .child(metric_card("Files", self.vault.files.len().to_string(), false))
-                    .child(metric_card("Folders", self.vault.folders.len().to_string(), false))
+                    .child(metric_card(
+                        "Files",
+                        self.vault.files.len().to_string(),
+                        false,
+                    ))
+                    .child(metric_card(
+                        "Folders",
+                        self.vault.folders.len().to_string(),
+                        false,
+                    ))
                     .child(metric_card(
                         "Links",
                         self.vault.total_wikilinks().to_string(),
