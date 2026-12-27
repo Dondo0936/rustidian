@@ -57,16 +57,31 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     }
 }
 
-/// Lowercases and folds common Latin / Vietnamese diacritics into base ASCII letters
-/// so searching works effortlessly with or without accents.
+/// Lowercases and folds common Latin / Vietnamese diacritics (both NFC and macOS NFD)
+/// into base ASCII letters so searching works effortlessly with or without accents.
 pub fn fold_str(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if is_combining_diacritic(ch) {
+            continue;
+        }
         for lc in ch.to_lowercase() {
-            out.push(fold_char(lc));
+            if !is_combining_diacritic(lc) {
+                out.push(fold_char(lc));
+            }
         }
     }
     out
+}
+
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
 }
 
 fn fold_char(c: char) -> char {
@@ -105,5 +120,8 @@ mod tests {
     fn supports_vietnamese_diacritic_folding() {
         assert!(fuzzy_score("Giấy UI/Bảng giá.md", "giay bang gia").is_some());
         assert!(fuzzy_score("Đồ án", "do an").is_some());
+        // macOS APFS often stores filenames in NFD decomposed form
+        let nfd_name = "Gia\u{0302}\u{0301}y UI/Ba\u{0306}\u{0309}ng gia\u{0301}.md";
+        assert!(fuzzy_score(nfd_name, "giay bang gia").is_some());
     }
 }

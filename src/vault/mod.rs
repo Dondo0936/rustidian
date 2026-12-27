@@ -1,8 +1,12 @@
+pub mod drive;
+pub mod drive_oauth;
+pub mod drive_sync;
 pub mod parser;
 pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
@@ -95,6 +99,12 @@ impl FileEntry {
             .iter()
             .filter(|l| l.target_file.is_some())
             .count()
+    }
+
+    /// Unified orphan predicate shared across Vault counts, Sidebar, Table, and Graph:
+    /// a file with no resolved outgoing wikilinks and no incoming backlinks.
+    pub fn is_orphan(&self) -> bool {
+        self.resolved_link_count() == 0 && self.backlinks.is_empty()
     }
 
     pub fn formatted_size(&self) -> String {
@@ -200,28 +210,30 @@ impl VaultIndex {
             }
 
             let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
-            let is_text_ext = is_markdown
-                || matches!(
-                    ext.as_str(),
-                    "txt"
-                        | "rs"
-                        | "toml"
-                        | "json"
-                        | "yaml"
-                        | "yml"
-                        | "css"
-                        | "html"
-                        | "ts"
-                        | "tsx"
-                        | "js"
-                        | "py"
-                        | "sh"
-                        | "csv"
-                        | "xml"
-                        | "svg"
-                        | "ini"
-                        | "cfg"
-                );
+            let is_workspace_stub = drive::is_google_workspace_ext(&ext);
+            let is_text_ext = !is_workspace_stub
+                && (is_markdown
+                    || matches!(
+                        ext.as_str(),
+                        "txt"
+                            | "rs"
+                            | "toml"
+                            | "json"
+                            | "yaml"
+                            | "yml"
+                            | "css"
+                            | "html"
+                            | "ts"
+                            | "tsx"
+                            | "js"
+                            | "py"
+                            | "sh"
+                            | "csv"
+                            | "xml"
+                            | "svg"
+                            | "ini"
+                            | "cfg"
+                    ));
 
             let mut is_binary = !is_text_ext;
             let mut title = stem.clone();
@@ -232,38 +244,56 @@ impl VaultIndex {
             let mut raw_links = Vec::new();
             let mut preview_lines = Vec::new();
 
-            if is_text_ext && size_bytes <= MAX_READ_BYTES {
-                if let Ok(bytes) = fs::read(&abs_path) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        if is_markdown {
-                            let parsed = parse_markdown(&text);
-                            if let Some(ft) = parsed.frontmatter_title {
-                                title = ft;
-                            } else if let Some((_, h1)) =
-                                parsed.headings.iter().find(|(lvl, _)| *lvl == 1)
-                            {
-                                title = h1.clone();
+            if is_text_ext {
+                if let Ok(mut fh) = fs::File::open(&abs_path) {
+                    let mut bytes = Vec::with_capacity(size_bytes.min(MAX_READ_BYTES) as usize);
+                    if fh.by_ref().take(MAX_READ_BYTES).read_to_end(&mut bytes).is_ok() {
+                        let truncated = size_bytes > MAX_READ_BYTES;
+                        let decoded = match String::from_utf8(bytes) {
+                            Ok(s) => Some(s),
+                            Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+                                let valid_len = err.utf8_error().valid_up_to();
+                                let mut raw = err.into_bytes();
+                                raw.truncate(valid_len);
+                                String::from_utf8(raw).ok()
                             }
-                            excerpt = parsed.excerpt;
-                            word_count = parsed.word_count;
-                            headings = parsed.headings;
-                            tags = parsed.tags;
-                            raw_links = parsed.links;
-                            preview_lines = parsed.preview_lines;
+                            Err(_) => None,
+                        };
+                        if let Some(text) = decoded {
+                            if is_markdown {
+                                let parsed = parse_markdown(&text);
+                                if let Some(ft) = parsed.frontmatter_title {
+                                    title = ft;
+                                } else if let Some((_, h1)) =
+                                    parsed.headings.iter().find(|(lvl, _)| *lvl == 1)
+                                {
+                                    title = h1.clone();
+                                }
+                                excerpt = parsed.excerpt;
+                                word_count = parsed.word_count;
+                                headings = parsed.headings;
+                                tags = parsed.tags;
+                                raw_links = parsed.links;
+                                preview_lines = parsed.preview_lines;
+                            } else {
+                                word_count = text.split_whitespace().count();
+                                preview_lines =
+                                    text.lines().take(120).map(|l| l.to_string()).collect();
+                                excerpt = preview_lines
+                                    .iter()
+                                    .find(|l| !l.trim().is_empty())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if excerpt.chars().count() > 140 {
+                                    excerpt = format!(
+                                        "{}...",
+                                        excerpt.chars().take(137).collect::<String>()
+                                    );
+                                }
+                            }
                         } else {
-                            word_count = text.split_whitespace().count();
-                            preview_lines = text.lines().take(120).map(|l| l.to_string()).collect();
-                            excerpt = preview_lines
-                                .iter()
-                                .find(|l| !l.trim().is_empty())
-                                .cloned()
-                                .unwrap_or_default();
-                            if excerpt.chars().count() > 140 {
-                                excerpt = format!("{}...", excerpt.chars().take(137).collect::<String>());
-                            }
+                            is_binary = true;
                         }
-                    } else {
-                        is_binary = true;
                     }
                 }
             }
@@ -293,26 +323,54 @@ impl VaultIndex {
             raw_files.push((entry, raw_links));
         }
 
-        // Deterministic sort by relative path
-        raw_files.sort_by(|(a, _), (b, _)| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
+        // Deterministic sort by relative path (case-insensitive with exact tiebreaker)
+        raw_files.sort_by(|(a, _), (b, _)| {
+            a.rel_path
+                .to_lowercase()
+                .cmp(&b.rel_path.to_lowercase())
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
 
         // Assign stable indices and build lookup tables for Obsidian-style link resolution
         let mut by_rel_lower: HashMap<String, usize> = HashMap::new();
         let mut by_rel_no_ext: HashMap<String, usize> = HashMap::new();
+        let mut by_name_lower: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_stem_lower: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut rel_no_ext_list: Vec<(String, usize)> = Vec::with_capacity(raw_files.len());
+        let mut file_meta: Vec<(String, String)> = Vec::with_capacity(raw_files.len());
 
         for (id, (file, _)) in raw_files.iter_mut().enumerate() {
             file.id = id;
             let rel_lower = file.rel_path.to_lowercase();
+            let folder_lower = file.folder.to_lowercase();
+            file_meta.push((folder_lower, rel_lower.clone()));
+
             by_rel_lower.insert(rel_lower.clone(), id);
-            if let Some(stripped) = rel_lower.strip_suffix(".md") {
+            if let Some(stripped) = strip_markdown_ext(&rel_lower) {
                 by_rel_no_ext.insert(stripped.to_string(), id);
+                rel_no_ext_list.push((stripped.to_string(), id));
             }
+            by_name_lower
+                .entry(file.name.to_lowercase())
+                .or_default()
+                .push(id);
             by_stem_lower
                 .entry(file.stem.to_lowercase())
                 .or_default()
                 .push(id);
         }
+
+        let pick_best = |candidates: &[usize], source_id: usize, source_folder: &str| -> Option<usize> {
+            candidates.iter().copied().min_by_key(|&cid| {
+                let (ref cand_folder, ref cand_rel) = file_meta[cid];
+                (
+                    cid == source_id,
+                    cand_folder.as_str() != source_folder,
+                    cand_rel.len(),
+                    cand_rel.as_str(),
+                )
+            })
+        };
 
         let mut files: Vec<FileEntry> = Vec::with_capacity(raw_files.len());
         let mut backlinks_map: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); raw_files.len()];
@@ -321,6 +379,7 @@ impl VaultIndex {
 
         for (mut file, raw_links) in raw_files {
             let source_id = file.id;
+            let source_folder_lower = file.folder.to_lowercase();
 
             for tag in &file.tags {
                 tags_map.entry(tag.clone()).or_default().push(source_id);
@@ -329,28 +388,55 @@ impl VaultIndex {
             let mut seen_targets = BTreeSet::new();
             for raw in raw_links {
                 let normalized = raw.target.replace('\\', "/");
-                let key = normalized
-                    .trim_matches('/')
-                    .strip_suffix(".md")
-                    .unwrap_or(normalized.trim_matches('/'))
-                    .to_lowercase();
+                let trimmed = normalized.trim_matches('/');
+                let trimmed_lower = trimmed.to_lowercase();
+                let key = strip_markdown_ext(&trimmed_lower)
+                    .unwrap_or(trimmed_lower.as_str())
+                    .to_string();
+                if key.is_empty() {
+                    continue;
+                }
 
                 let resolved = by_rel_lower
-                    .get(&normalized.to_lowercase())
+                    .get(&trimmed_lower)
                     .copied()
                     .or_else(|| by_rel_no_ext.get(&key).copied())
                     .or_else(|| {
-                        let stem_key = key.rsplit('/').next().unwrap_or(&key);
-                        by_stem_lower.get(stem_key).and_then(|candidates| {
-                            // Prefer file in same folder if ambiguous, else shortest rel_path
-                            candidates.iter().copied().min_by_key(|&cid| {
-                                (cid == source_id, key.len())
-                            })
-                        })
+                        if key.contains('/') {
+                            // Path-qualified link: match vault-relative path suffix, never an unrelated folder
+                            let suffix = format!("/{key}");
+                            let suffix_full = format!("/{trimmed_lower}");
+                            let matches: Vec<usize> = rel_no_ext_list
+                                .iter()
+                                .filter(|(rel, _)| rel.ends_with(&suffix))
+                                .map(|(_, id)| *id)
+                                .chain(
+                                    file_meta
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, (_, rel))| rel.ends_with(&suffix_full))
+                                        .map(|(id, _)| id),
+                                )
+                                .collect();
+                            pick_best(&matches, source_id, &source_folder_lower)
+                        } else {
+                            by_name_lower
+                                .get(&trimmed_lower)
+                                .and_then(|c| pick_best(c, source_id, &source_folder_lower))
+                                .or_else(|| {
+                                    by_stem_lower
+                                        .get(&key)
+                                        .and_then(|c| pick_best(c, source_id, &source_folder_lower))
+                                })
+                        }
                     });
 
-                // Avoid self-loop clutter
-                let target_file = resolved.filter(|&cid| cid != source_id);
+                // Skip self-links cleanly (e.g. `[[ThisNote#Section]]`) instead of flagging them broken
+                if resolved == Some(source_id) {
+                    continue;
+                }
+
+                let target_file = resolved;
 
                 if !seen_targets.insert((key.clone(), target_file)) {
                     continue;
@@ -459,26 +545,49 @@ impl VaultIndex {
     }
 
     pub fn orphan_count(&self) -> usize {
-        self.files
-            .iter()
-            .filter(|f| f.resolved_link_count() == 0 && f.backlinks.is_empty())
-            .count()
+        self.files.iter().filter(|f| f.is_orphan()).count()
     }
 }
 
+/// Validates user-supplied relative note/folder path segments to prevent path traversal,
+/// hidden dotfile creation (which the vault scanner ignores), and illegal filename characters.
+fn validate_rel_segments(cleaned: &str, label: &str) -> Result<()> {
+    if cleaned.is_empty() {
+        bail!("{label} cannot be empty");
+    }
+    for seg in cleaned.split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            bail!("Invalid empty path segment in {label}");
+        }
+        if seg == "." || seg == ".." {
+            bail!("Invalid path component '{seg}'");
+        }
+        if seg.starts_with('.') {
+            bail!("{label} cannot start with '.' (hidden entries are excluded from vaults)");
+        }
+        if seg
+            .chars()
+            .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'))
+        {
+            bail!("{label} contains invalid filename characters");
+        }
+    }
+    Ok(())
+}
+
 /// Creates a real Markdown note on disk inside `root/folder/title.md`.
-/// If `title` includes subdirectories (e.g. `Design/Unwritten Spec`), parent folders are created.
-pub fn create_note_file(root: &Path, folder: &str, raw_title: &str) -> Result<PathBuf> {
+/// Returns `(path, created_new)` where `created_new` is `false` if the file already existed.
+pub fn create_note_file_ex(root: &Path, folder: &str, raw_title: &str) -> Result<(PathBuf, bool)> {
     let cleaned = raw_title
         .trim()
         .replace('\\', "/")
         .trim_matches('/')
         .to_string();
-    if cleaned.is_empty() {
-        bail!("Note name cannot be empty");
-    }
-    if cleaned.contains("..") {
-        bail!("Invalid path component '..'");
+    validate_rel_segments(&cleaned, "Note name")?;
+    let clean_folder = folder.trim().replace('\\', "/").trim_matches('/').to_string();
+    if !clean_folder.is_empty() {
+        validate_rel_segments(&clean_folder, "Target folder")?;
     }
 
     let rel_with_ext = if cleaned.to_ascii_lowercase().ends_with(".md") {
@@ -487,14 +596,17 @@ pub fn create_note_file(root: &Path, folder: &str, raw_title: &str) -> Result<Pa
         format!("{cleaned}.md")
     };
 
-    let target_path = if folder.is_empty() || cleaned.contains('/') {
+    let target_path = if clean_folder.is_empty() {
         root.join(&rel_with_ext)
     } else {
-        root.join(folder).join(&rel_with_ext)
+        root.join(&clean_folder).join(&rel_with_ext)
     };
 
+    if target_path.is_dir() {
+        bail!("A folder already exists at {}", rel_with_ext);
+    }
     if target_path.exists() {
-        return Ok(target_path);
+        return Ok((target_path, false));
     }
 
     if let Some(parent) = target_path.parent() {
@@ -511,20 +623,30 @@ pub fn create_note_file(root: &Path, folder: &str, raw_title: &str) -> Result<Pa
     fs::write(&target_path, content)
         .with_context(|| format!("Failed to write {}", target_path.display()))?;
 
-    Ok(target_path)
+    Ok((target_path, true))
+}
+
+/// Creates a real Markdown note on disk inside `root/folder/title.md`.
+/// If `title` includes subdirectories (e.g. `Design/Unwritten Spec`), parent folders are created.
+pub fn create_note_file(root: &Path, folder: &str, raw_title: &str) -> Result<PathBuf> {
+    create_note_file_ex(root, folder, raw_title).map(|(path, _)| path)
 }
 
 /// Creates a new subdirectory inside `root/parent/name`.
 pub fn create_folder_dir(root: &Path, parent: &str, name: &str) -> Result<PathBuf> {
     let cleaned = name.trim().replace('\\', "/").trim_matches('/').to_string();
-    if cleaned.is_empty() || cleaned.contains("..") {
-        bail!("Invalid folder name");
+    validate_rel_segments(&cleaned, "Folder name")?;
+    if !parent.is_empty() {
+        validate_rel_segments(&parent.replace('\\', "/"), "Parent folder")?;
     }
     let target = if parent.is_empty() {
         root.join(&cleaned)
     } else {
         root.join(parent).join(&cleaned)
     };
+    if target.is_file() {
+        bail!("A file already exists at {}", cleaned);
+    }
     fs::create_dir_all(&target)
         .with_context(|| format!("Failed to create directory {}", target.display()))?;
     Ok(target)
@@ -544,21 +666,59 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<usize> {
 }
 
 /// Starts a native OS filesystem watcher (`FSEvents` on macOS, `ReadDirectoryChangesW` on Windows).
-/// Sends a unit signal over `tx` whenever files under `root` change.
+/// Sends a unit signal over `tx` whenever non-ignored files under `root` change.
 pub fn start_vault_watcher(
     root: &Path,
 ) -> Result<(RecommendedWatcher, mpsc::Receiver<()>)> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let raw_root = root.to_path_buf();
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
             // Ignore pure access/metadata noise
-            if !event.kind.is_access() {
+            if event.kind.is_access() {
+                return;
+            }
+            // Ignore events touching only dotfiles (like `.rustidian-colors.json`) or ignored dirs
+            let relevant = event.paths.is_empty()
+                || event.paths.iter().any(|p| {
+                    !should_ignore_watch_path(p, &canonical_root, &raw_root)
+                });
+            if relevant {
                 let _ = tx.send(());
             }
         }
     })?;
     watcher.watch(root, RecursiveMode::Recursive)?;
     Ok((watcher, rx))
+}
+
+fn should_ignore_watch_path(path: &Path, canonical_root: &Path, raw_root: &Path) -> bool {
+    let rel = path
+        .strip_prefix(canonical_root)
+        .or_else(|_| path.strip_prefix(raw_root));
+    let Ok(rel) = rel else {
+        return false;
+    };
+    for comp in rel.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            if name.starts_with('.')
+                || IGNORED_DIRS.contains(&name.as_ref())
+                || drive::is_drive_temp_name(&name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_markdown_ext(lower_path: &str) -> Option<&str> {
+    lower_path
+        .strip_suffix(".md")
+        .or_else(|| lower_path.strip_suffix(".markdown"))
+        .or_else(|| lower_path.strip_suffix(".mdx"))
 }
 
 /// Drains pending watcher notifications with a small check so bursts coalesce into one re-scan.
@@ -633,7 +793,7 @@ fn should_ignore(entry: &walkdir::DirEntry, root: &Path) -> bool {
         return false;
     }
     let name = entry.file_name().to_string_lossy();
-    if name.starts_with('.') {
+    if name.starts_with('.') || drive::is_drive_temp_name(&name) {
         return true;
     }
     if entry.file_type().is_dir() && IGNORED_DIRS.contains(&name.as_ref()) {
@@ -689,10 +849,155 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let created = create_note_file(&dir, "Notes", "Quick Idea").unwrap();
+        let (created, is_new) = create_note_file_ex(&dir, "Notes", "Quick Idea").unwrap();
+        assert!(is_new);
         assert!(created.exists());
         let text = fs::read_to_string(&created).unwrap();
         assert!(text.starts_with("# Quick Idea"));
+
+        // Creating an existing note distinguishes already-existing from newly created
+        let (again, is_new_again) = create_note_file_ex(&dir, "Notes", "Quick Idea").unwrap();
+        assert_eq!(again, created);
+        assert!(!is_new_again);
+
+        // Nested subpath inside an explicit folder stays inside that folder
+        let nested = create_note_file(&dir, "Notes", "Sub/Idea").unwrap();
+        assert_eq!(nested, dir.join("Notes/Sub/Idea.md"));
+
+        // Rejects hidden dotfiles, traversal, and illegal chars
+        assert!(create_note_file(&dir, "", ".hidden").is_err());
+        assert!(create_note_file(&dir, "", ".md").is_err());
+        assert!(create_note_file(&dir, "", "../escape").is_err());
+        assert!(create_folder_dir(&dir, "", ".secret").is_err());
+        assert!(create_folder_dir(&dir, "", "a/../b").is_err());
+        // Allows double-dots inside normal note titles
+        let ellipsis = create_note_file(&dir, "", "Notes...Draft").unwrap();
+        assert!(ellipsis.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_oversized_text_file_with_capped_preview_instead_of_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustidian_large_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // > 512 KiB markdown file with multibyte UTF-8 characters near the boundary
+        let mut big = String::from("# Big Vietnamese Note\n\n");
+        while big.len() < (MAX_READ_BYTES as usize) + 4096 {
+            big.push_str("Giấy UI giữ góc vuông và nét đứt rõ ràng.\n");
+        }
+        fs::write(dir.join("Big.md"), &big).unwrap();
+
+        let vault = VaultIndex::scan(&dir).unwrap();
+        let entry = vault.file_by_rel_path("Big.md").unwrap();
+        assert!(!entry.is_binary, "large UTF-8 file should remain text");
+        assert_eq!(entry.title, "Big Vietnamese Note");
+        assert!(
+            !entry.preview_lines.is_empty(),
+            "large text file should populate capped preview lines"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_self_links_case_insensitive_md_and_ambiguous_stems() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustidian_links_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("A")).unwrap();
+        fs::create_dir_all(dir.join("B")).unwrap();
+
+        // Self-link with heading anchor should NOT be flagged as broken; uppercase .MD should resolve;
+        // ambiguous `Index` should prefer same folder `A/Index.md` over `B/Index.md`;
+        // explicit missing path `Missing/Index` should remain unresolved instead of matching `A/Index.md`.
+        fs::write(
+            dir.join("A/Start.md"),
+            "Self [[Start#Top]], ext [[Target.MD]], local [[Index]], missing [[Missing/Index]].\n",
+        )
+        .unwrap();
+        fs::write(dir.join("A/Index.md"), "# A Index\n").unwrap();
+        fs::write(dir.join("B/Index.md"), "# B Index\n").unwrap();
+        fs::write(dir.join("Target.md"), "# Target\n").unwrap();
+
+        let vault = VaultIndex::scan(&dir).unwrap();
+        let start = vault.file_by_rel_path("A/Start.md").unwrap();
+        let a_index = vault.file_by_rel_path("A/Index.md").unwrap().id;
+        let target = vault.file_by_rel_path("Target.md").unwrap().id;
+
+        assert_eq!(start.broken_link_count(), 1, "only Missing/Index should be broken");
+        assert!(start
+            .outgoing_links
+            .iter()
+            .any(|l| l.target == "Target.MD" && l.target_file == Some(target)));
+        assert!(start
+            .outgoing_links
+            .iter()
+            .any(|l| l.target == "Index" && l.target_file == Some(a_index)));
+        assert!(start
+            .outgoing_links
+            .iter()
+            .any(|l| l.target == "Missing/Index" && l.target_file.is_none()));
+        assert!(
+            !vault.unresolved.iter().any(|u| u.key == "start"),
+            "self-link must never appear as unresolved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_ignores_dotfiles_and_ignored_dirs_under_vault_only() {
+        let root = PathBuf::from("/tmp/.hidden-parent/my-vault");
+        assert!(should_ignore_watch_path(
+            &root.join(".rustidian-colors.json"),
+            &root,
+            &root
+        ));
+        assert!(should_ignore_watch_path(
+            &root.join(".rustidian-drive-sync.json"),
+            &root,
+            &root
+        ));
+        assert!(should_ignore_watch_path(&root.join("desktop.ini"), &root, &root));
+        assert!(should_ignore_watch_path(
+            &root.join(".tmp.driveupload/1234"),
+            &root,
+            &root
+        ));
+        assert!(should_ignore_watch_path(&root.join(".git/index"), &root, &root));
+        assert!(should_ignore_watch_path(&root.join("target/debug/bin"), &root, &root));
+        assert!(!should_ignore_watch_path(&root.join("Notes/Idea.md"), &root, &root));
+    }
+
+    #[test]
+    fn scanner_ignores_drive_temp_files_and_keeps_gdoc_as_non_text_stub() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustidian_drive_scan_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".tmp.driveupload")).unwrap();
+        fs::write(dir.join(".tmp.driveupload/temp.bin"), b"tmp").unwrap();
+        fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]\n").unwrap();
+        fs::write(
+            dir.join("Roadmap.gdoc"),
+            r#"{"url":"https://docs.google.com/document/d/abc123/edit"}"#,
+        )
+        .unwrap();
+
+        let vault = VaultIndex::scan(&dir).unwrap();
+        assert_eq!(vault.files.len(), 1);
+        let gdoc = vault.file_by_rel_path("Roadmap.gdoc").unwrap();
+        assert!(gdoc.is_binary, ".gdoc stub should be scanned as non-text workspace stub");
+        assert!(!gdoc.is_markdown);
 
         let _ = fs::remove_dir_all(&dir);
     }

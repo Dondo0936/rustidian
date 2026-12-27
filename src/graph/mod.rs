@@ -127,17 +127,35 @@ impl ForceGraph {
                         return false;
                     }
                 }
-                if !options.show_orphans
-                    && f.resolved_link_count() == 0
-                    && f.backlinks.is_empty()
-                    && f.broken_link_count() == 0
-                {
+                if !options.show_orphans && f.is_orphan() {
                     return false;
                 }
                 true
             })
             .map(|f| f.id)
             .collect();
+
+        // When narrowing by tag or hiding orphans, only show folder hubs that contain matching files.
+        let prune_empty_folders = tag_filter.is_some() || !options.show_orphans;
+        let active_folders: HashSet<String> = if prune_empty_folders {
+            let mut set = HashSet::new();
+            for f in &vault.files {
+                if !included_files.contains(&f.id) {
+                    continue;
+                }
+                let mut cur = f.folder.as_str();
+                while !cur.is_empty() {
+                    set.insert(cur.to_string());
+                    cur = match cur.rfind('/') {
+                        Some(idx) => &cur[..idx],
+                        None => "",
+                    };
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
 
         // 1. Folder hub nodes
         if options.show_folders {
@@ -147,6 +165,9 @@ impl ForceGraph {
                     if folder.rel_path != ff && !folder.rel_path.starts_with(&prefix) {
                         continue;
                     }
+                }
+                if prune_empty_folders && !active_folders.contains(&folder.rel_path) {
+                    continue;
                 }
                 let id = nodes.len();
                 let key = format!("folder:{}", folder.rel_path);
@@ -393,8 +414,11 @@ impl ForceGraph {
             options,
         };
 
-        // Pre-warm layout slightly on initial creation so first painted frame is immediately legible
-        if previous.is_none() {
+        // Pre-warm layout slightly on initial creation so first painted frame is immediately legible.
+        // An empty graph stays settled immediately so background ticks never spin at 60fps.
+        if graph.nodes.is_empty() {
+            graph.alpha = 0.0;
+        } else if previous.is_none() {
             for _ in 0..85 {
                 graph.step();
             }

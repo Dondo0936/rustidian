@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div, prelude::*, px};
 
 use crate::assets::{
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_FILE, ICON_FILE_TEXT, ICON_FIT,
@@ -8,7 +8,7 @@ use crate::assets::{
 };
 use crate::theme::Theme;
 use crate::ui::app::{QuickFilter, RustidianApp, SIDEBAR_FOLDER_PAGE_STEP, Selection, ViewMode};
-use crate::ui::primitives::{filter_pill, icon, status_dot};
+use crate::ui::primitives::{TooltipExt, filter_pill, icon, status_dot};
 use crate::vault::search::fuzzy_score;
 
 /// Max visual indent depth so deeply nested folders (`a/b/c/d/e/f/file.rs`) never clip names.
@@ -58,7 +58,7 @@ impl RustidianApp {
                     }
                 }
                 QuickFilter::Orphans => {
-                    if file.resolved_link_count() > 0 || !file.backlinks.is_empty() {
+                    if !file.is_orphan() {
                         continue;
                     }
                 }
@@ -112,7 +112,9 @@ impl RustidianApp {
             cx,
         );
 
-        let any_expanded = !self.expanded_folders.is_empty();
+        let has_folders = !self.vault.folders.is_empty();
+        let any_expanded =
+            !self.expanded_folders.is_empty() || (has_folders && self.root_files_expanded);
         let active_filter = self.has_active_filters();
         let tags: Vec<(String, usize)> = self
             .vault
@@ -155,6 +157,7 @@ impl RustidianApp {
                                         .rounded(px(Theme::RADIUS_SM))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(Theme::hover()))
+                                        .paper_tooltip("Clear explorer filter text")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.sidebar_query.clear();
                                             this.sidebar_filter_input
@@ -178,8 +181,10 @@ impl RustidianApp {
                                     self.quick_filter == QuickFilter::All,
                                     false,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .paper_tooltip("Show all files in explorer and table")
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.quick_filter = QuickFilter::All;
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
                             )
@@ -191,7 +196,12 @@ impl RustidianApp {
                                         self.quick_filter == QuickFilter::BrokenLinks,
                                         true,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .paper_tooltip(if self.quick_filter == QuickFilter::BrokenLinks {
+                                        "Clear unresolved-link filter"
+                                    } else {
+                                        "Show only files with unresolved [[wikilinks]]"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.quick_filter =
                                             if this.quick_filter == QuickFilter::BrokenLinks {
                                                 QuickFilter::All
@@ -203,6 +213,7 @@ impl RustidianApp {
                                         {
                                             this.view_mode = ViewMode::Split;
                                         }
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     })),
                                 )
@@ -214,13 +225,19 @@ impl RustidianApp {
                                     self.quick_filter == QuickFilter::Orphans,
                                     false,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .paper_tooltip(if self.quick_filter == QuickFilter::Orphans {
+                                    "Clear orphan filter"
+                                } else {
+                                    "Show only isolated files with no links or backlinks"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.quick_filter =
                                         if this.quick_filter == QuickFilter::Orphans {
                                             QuickFilter::All
                                         } else {
                                             QuickFilter::Orphans
                                         };
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
                             ),
@@ -253,8 +270,12 @@ impl RustidianApp {
                                         .text_color(Theme::ink())
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(Theme::ballpoint_blue()))
+                                        .paper_tooltip(
+                                            "Reset all active folder, #tag, quick, and search filters",
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_all_filters(window, cx);
+                                            window.focus(&this.focus_handle, cx);
                                         }))
                                         .child("Clear"),
                                 ),
@@ -274,28 +295,36 @@ impl RustidianApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Theme::ink_muted())
                     .child("EXPLORER")
-                    .child(
-                        div()
-                            .id("sidebar-toggle-expand-all")
-                            .cursor_pointer()
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|s| s.text_color(Theme::ink()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if any_expanded {
-                                    this.expanded_folders.clear();
-                                    this.root_files_expanded = false;
+                    .when(has_folders, |this| {
+                        this.child(
+                            div()
+                                .id("sidebar-toggle-expand-all")
+                                .cursor_pointer()
+                                .font_weight(FontWeight::MEDIUM)
+                                .hover(|s| s.text_color(Theme::ink()))
+                                .paper_tooltip(if any_expanded {
+                                    "Collapse all folders in explorer"
                                 } else {
-                                    for f in &this.vault.folders {
-                                        if f.depth <= 1 {
-                                            this.expanded_folders.insert(f.rel_path.clone());
+                                    "Expand top folder levels in explorer"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if any_expanded {
+                                        this.expanded_folders.clear();
+                                        this.root_files_expanded = false;
+                                    } else {
+                                        for f in &this.vault.folders {
+                                            if f.depth <= 1 {
+                                                this.expanded_folders.insert(f.rel_path.clone());
+                                            }
                                         }
+                                        this.root_files_expanded = true;
                                     }
-                                    this.root_files_expanded = true;
-                                }
-                                cx.notify();
-                            }))
-                            .child(if any_expanded { "Collapse" } else { "Expand" }),
-                    ),
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(if any_expanded { "Collapse" } else { "Expand" }),
+                        )
+                    }),
             )
             // 3. Scrollable Unified Hierarchy Tree + Compact Collapsible Tags
             .child(
@@ -342,6 +371,11 @@ impl RustidianApp {
                                         .rounded(px(Theme::RADIUS_SM))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(Theme::hover()))
+                                        .paper_tooltip(if expanded {
+                                            "Collapse vault #tags"
+                                        } else {
+                                            "Expand vault #tags"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.tags_expanded = !this.tags_expanded;
                                             cx.notify();
@@ -413,7 +447,14 @@ impl RustidianApp {
                                                             s.bg(Theme::hover())
                                                         }
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                    .paper_tooltip(if active {
+                                                        format!("Clear #{tag} filter ({count} files)")
+                                                    } else {
+                                                        format!(
+                                                            "Filter graph, table & explorer by #{tag} ({count})"
+                                                        )
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
                                                         if this.tag_filter.as_deref()
                                                             == Some(tag_click.as_str())
                                                         {
@@ -422,6 +463,7 @@ impl RustidianApp {
                                                             this.tag_filter =
                                                                 Some(tag_click.clone());
                                                         }
+                                                        window.focus(&this.focus_handle, cx);
                                                         this.rebuild_graph(cx);
                                                     }))
                                                     .child(icon(
@@ -505,6 +547,43 @@ impl RustidianApp {
                 let rel_toggle = folder.rel_path.clone();
                 let rel_scope = folder.rel_path.clone();
                 let rel_select = folder.rel_path.clone();
+                let tree_filtered =
+                    filtering || self.tag_filter.is_some() || self.quick_filter != QuickFilter::All;
+                let visible_count = if tree_filtered {
+                    self.count_visible_files_in_folder(&folder.rel_path, child_folders, direct_files)
+                } else {
+                    folder.total_file_count
+                };
+                let broken_suffix = if folder.broken_link_count > 0 {
+                    format!(
+                        " · {} unresolved",
+                        folder.broken_link_count
+                    )
+                } else {
+                    String::new()
+                };
+                let folder_tooltip = if tree_filtered {
+                    format!(
+                        "{}/ ({visible_count} matching of {} total{broken_suffix}) — click to inspect",
+                        folder.rel_path, folder.total_file_count
+                    )
+                } else {
+                    format!(
+                        "{}/ ({} {}{broken_suffix}) — click to toggle & inspect",
+                        folder.rel_path,
+                        folder.total_file_count,
+                        if folder.total_file_count == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    )
+                };
+                let scope_tooltip = if is_scoped {
+                    format!("Clear graph & table scope for {}/", folder.rel_path)
+                } else {
+                    format!("Scope graph & table to {}/", folder.rel_path)
+                };
 
                 out.push(
                     div()
@@ -517,8 +596,10 @@ impl RustidianApp {
                         .pr(px(6.))
                         .rounded(px(Theme::RADIUS_SM))
                         .cursor_pointer()
-                        .bg(if is_selected || is_scoped {
+                        .bg(if is_selected {
                             Theme::selected()
+                        } else if is_scoped {
+                            color.tint
                         } else {
                             gpui::rgba(0)
                         })
@@ -529,11 +610,13 @@ impl RustidianApp {
                                 s.bg(Theme::hover())
                             }
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.expanded_folders.remove(&rel_toggle) {
+                        .paper_tooltip(folder_tooltip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !filtering && !this.expanded_folders.remove(&rel_toggle) {
                                 this.expanded_folders.insert(rel_toggle.clone());
                             }
                             this.select_folder(rel_select.clone(), cx);
+                            window.focus(&this.focus_handle, cx);
                         }))
                         // Chevron
                         .child(icon(
@@ -595,15 +678,23 @@ impl RustidianApp {
                                 .justify_center()
                                 .size(px(20.))
                                 .rounded(px(4.))
-                                .bg(if is_scoped { color.tint } else { gpui::rgba(0) })
+                                .bg(if is_scoped {
+                                    Theme::paper()
+                                } else {
+                                    gpui::rgba(0)
+                                })
                                 .hover(|s| s.bg(Theme::track()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .block_mouse_except_scroll()
+                                .paper_tooltip(scope_tooltip)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     if this.folder_filter.as_deref() == Some(rel_scope.as_str()) {
                                         this.folder_filter = None;
                                     } else {
                                         this.folder_filter = Some(rel_scope.clone());
                                     }
+                                    window.focus(&this.focus_handle, cx);
                                     this.rebuild_graph(cx);
                                 }))
                                 .child(icon(
@@ -621,7 +712,7 @@ impl RustidianApp {
                                 .font_family(Theme::font_mono())
                                 .text_size(px(11.))
                                 .text_color(Theme::ink_muted())
-                                .child(folder.total_file_count.to_string()),
+                                .child(visible_count.to_string()),
                         )
                         .into_any_element(),
                 );
@@ -659,6 +750,11 @@ impl RustidianApp {
                         .rounded(px(Theme::RADIUS_SM))
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
+                        .paper_tooltip(if expanded {
+                            "Collapse vault root files"
+                        } else {
+                            "Expand vault root files"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.root_files_expanded = !this.root_files_expanded;
                             cx.notify();
@@ -707,10 +803,27 @@ impl RustidianApp {
             for &fid in &file_ids[..shown_count] {
                 let file = &self.vault.files[fid];
                 let selected = matches!(self.selection, Selection::File(id) if id == fid);
-                let has_broken = file.broken_link_count() > 0;
+                let broken = file.broken_link_count();
+                let has_broken = broken > 0;
+                let backlink_count = file.backlinks.len();
                 let color = self
                     .colors
                     .resolve_file(&self.vault, &file.rel_path, &file.folder);
+                let mut meta_parts = vec![file.formatted_size()];
+                if has_broken {
+                    meta_parts.push(format!("{broken} unresolved"));
+                }
+                if backlink_count > 0 {
+                    meta_parts.push(format!(
+                        "{backlink_count} {}",
+                        if backlink_count == 1 {
+                            "backlink"
+                        } else {
+                            "backlinks"
+                        }
+                    ));
+                }
+                let file_tooltip = format!("{} ({})", file.rel_path, meta_parts.join(" · "));
 
                 out.push(
                     div()
@@ -729,8 +842,10 @@ impl RustidianApp {
                             gpui::rgba(0)
                         })
                         .hover(move |s| if selected { s } else { s.bg(Theme::hover()) })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .paper_tooltip(file_tooltip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_file(fid, cx);
+                            window.focus(&this.focus_handle, cx);
                         }))
                         // Crisp square paper color dot matching the node color in the graph
                         .child(
@@ -772,13 +887,13 @@ impl RustidianApp {
                         .when(has_broken, |this| {
                             this.child(status_dot(Theme::stamp_red()))
                         })
-                        .when(!file.backlinks.is_empty(), |this| {
+                        .when(backlink_count > 0, |this| {
                             this.child(
                                 div()
                                     .font_family(Theme::font_mono())
                                     .text_size(px(11.))
                                     .text_color(Theme::ink_subtle())
-                                    .child(file.backlinks.len().to_string()),
+                                    .child(backlink_count.to_string()),
                             )
                         })
                         .into_any_element(),
@@ -805,6 +920,9 @@ impl RustidianApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(Theme::ink_muted())
                         .hover(|s| s.bg(Theme::hover()).text_color(Theme::ink()))
+                        .paper_tooltip(format!(
+                            "Reveal {next_step} more files in this folder ({remaining} hidden)"
+                        ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.folder_file_limits.insert(parent_key.clone(), next_limit);
                             cx.notify();
@@ -822,21 +940,23 @@ impl RustidianApp {
         child_folders: &HashMap<&str, Vec<usize>>,
         direct_files: &HashMap<&str, Vec<usize>>,
     ) -> bool {
-        if direct_files
-            .get(folder_rel)
-            .is_some_and(|v| !v.is_empty())
-        {
-            return true;
-        }
+        self.count_visible_files_in_folder(folder_rel, child_folders, direct_files) > 0
+    }
+
+    fn count_visible_files_in_folder(
+        &self,
+        folder_rel: &str,
+        child_folders: &HashMap<&str, Vec<usize>>,
+        direct_files: &HashMap<&str, Vec<usize>>,
+    ) -> usize {
+        let mut count = direct_files.get(folder_rel).map_or(0, Vec::len);
         if let Some(children) = child_folders.get(folder_rel) {
             for &cidx in children {
                 let sub = &self.vault.folders[cidx].rel_path;
-                if self.folder_has_any_visible_file(sub, child_folders, direct_files) {
-                    return true;
-                }
+                count += self.count_visible_files_in_folder(sub, child_folders, direct_files);
             }
         }
-        false
+        count
     }
 
     fn active_filter_summary(&self) -> String {
@@ -855,6 +975,9 @@ impl RustidianApp {
         }
         if !self.sidebar_query.trim().is_empty() {
             parts.push(format!("\"{}\"", self.sidebar_query.trim()));
+        }
+        if !self.table_query.trim().is_empty() {
+            parts.push(format!("table:\"{}\"", self.table_query.trim()));
         }
         parts.join(" · ")
     }

@@ -144,8 +144,10 @@ impl ColorStore {
     pub fn save(&self, vault_root: &Path) -> anyhow::Result<()> {
         let path = vault_root.join(COLOR_STORE_FILE);
         if self.files.is_empty() && self.folders.is_empty() {
-            if path.exists() {
-                let _ = fs::remove_file(&path);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
             return Ok(());
         }
@@ -299,7 +301,7 @@ fn build_resolved(hex: u32, is_custom: bool, source: ColorSource) -> ResolvedCol
 }
 
 pub fn with_alpha(hex: u32, alpha: u8) -> Rgba {
-    rgba((hex << 8) | (alpha as u32))
+    rgba(((hex & 0x00ff_ffff) << 8) | (alpha as u32))
 }
 
 pub fn format_hex(hex: u32) -> String {
@@ -307,11 +309,15 @@ pub fn format_hex(hex: u32) -> String {
 }
 
 pub fn parse_hex(input: &str) -> Option<u32> {
-    let trimmed = input.trim().trim_start_matches('#');
-    if trimmed.len() == 6 {
-        u32::from_str_radix(trimmed, 16).ok()
-    } else if trimmed.len() == 3 {
-        let mut chars = trimmed.chars();
+    let trimmed = input.trim();
+    let hex_part = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if hex_part.len() == 6 {
+        u32::from_str_radix(hex_part, 16).ok()
+    } else if hex_part.len() == 3 {
+        let mut chars = hex_part.chars();
         let r = chars.next()?.to_digit(16)?;
         let g = chars.next()?.to_digit(16)?;
         let b = chars.next()?.to_digit(16)?;
@@ -449,8 +455,39 @@ mod tests {
     #[test]
     fn parses_3_and_6_digit_hex_strings() {
         assert_eq!(parse_hex("#1a73e8"), Some(0x1a73e8));
+        assert_eq!(parse_hex(" #1A73E8 "), Some(0x1a73e8));
         assert_eq!(parse_hex("0f766e"), Some(0x0f766e));
         assert_eq!(parse_hex("#0af"), Some(0x00aaff));
         assert_eq!(parse_hex("not-hex"), None);
+        assert_eq!(parse_hex("#+12345"), None);
+        assert_eq!(parse_hex("+12345"), None);
+        assert_eq!(parse_hex("##1a73e8"), None);
+        assert_eq!(parse_hex("#12345"), None);
+    }
+
+    #[test]
+    fn saves_reloads_and_cleans_up_empty_color_store() {
+        let dir = std::env::temp_dir().join(format!("rustidian_colors_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut store = ColorStore::default();
+        store.set_file_color("Notes/Test.md", 0x1a73e8);
+        store.set_folder_color("Notes", 0x0f766e);
+        store.save(&dir).unwrap();
+
+        let store_file = dir.join(COLOR_STORE_FILE);
+        assert!(store_file.exists());
+
+        let loaded = ColorStore::load(&dir);
+        assert_eq!(loaded.files.get("Notes/Test.md").map(String::as_str), Some("#1a73e8"));
+        assert_eq!(loaded.folders.get("Notes").map(String::as_str), Some("#0f766e"));
+
+        store.clear_file_color("Notes/Test.md");
+        store.clear_folder_color("Notes");
+        store.save(&dir).unwrap();
+        assert!(!store_file.exists(), "empty store should remove .rustidian-colors.json");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

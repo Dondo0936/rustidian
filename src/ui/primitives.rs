@@ -1,6 +1,7 @@
 use gpui::{Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px, svg};
 
 use crate::theme::Theme;
+pub use crate::ui::tooltip::{TOOLTIP_DELAY, TooltipExt, mod_shortcut, shortcut_mod};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -31,8 +32,11 @@ pub fn tool_button(
     icon_path: &'static str,
     active: bool,
 ) -> Stateful<Div> {
+    let id = id.into();
+    let group_name = SharedString::from(format!("tool-{id:?}"));
     div()
         .id(id)
+        .group(group_name.clone())
         .flex()
         .items_center()
         .justify_center()
@@ -43,11 +47,14 @@ pub fn tool_button(
         .bg(if active { Theme::hover() } else { gpui::rgba(0) })
         .text_color(if active { Theme::ink() } else { Theme::ink_muted() })
         .hover(|s| s.bg(Theme::hover()).text_color(Theme::ink()))
-        .child(icon(
-            icon_path,
-            16.0,
-            if active { Theme::ink() } else { Theme::ink_muted() },
-        ))
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(16.0))
+                .flex_shrink_0()
+                .text_color(if active { Theme::ink() } else { Theme::ink_muted() })
+                .group_hover(group_name, |s| s.text_color(Theme::ink())),
+        )
 }
 
 /// Clickable rounded action button (`6px` radius, `26px` min-height).
@@ -96,8 +103,17 @@ pub fn action_button(
         ),
     };
 
+    let id = id.into();
+    let group_name = SharedString::from(format!("act-{id:?}"));
+    let hover_fg = match variant {
+        ButtonVariant::Danger => Some(Theme::paper()),
+        ButtonVariant::Ghost => Some(Theme::ink()),
+        _ => None,
+    };
+
     let mut el = div()
         .id(id)
+        .group(group_name.clone())
         .flex()
         .items_center()
         .justify_center()
@@ -120,15 +136,22 @@ pub fn action_button(
 
     el = el.hover(move |s| {
         let s = s.bg(hover_bg);
-        match variant {
-            ButtonVariant::Danger => s.text_color(Theme::paper()),
-            ButtonVariant::Ghost => s.text_color(Theme::ink()),
-            _ => s,
+        match hover_fg {
+            Some(c) => s.text_color(c),
+            None => s,
         }
     });
 
     if let Some(path) = icon_path {
-        el = el.child(icon(path, 14.0, fg));
+        let mut ic = svg()
+            .path(path)
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(fg);
+        if let Some(c) = hover_fg {
+            ic = ic.group_hover(group_name, move |s| s.text_color(c));
+        }
+        el = el.child(ic);
     }
 
     el.child(label)
@@ -168,6 +191,8 @@ pub fn segmented_item(
     icon_path: Option<&'static str>,
     active: bool,
 ) -> Stateful<Div> {
+    let id = id.into();
+    let group_name = SharedString::from(format!("seg-{id:?}"));
     let fg = if active {
         Theme::paper()
     } else {
@@ -176,6 +201,7 @@ pub fn segmented_item(
 
     let mut el = div()
         .id(id)
+        .group(group_name.clone())
         .flex()
         .items_center()
         .justify_center()
@@ -198,7 +224,15 @@ pub fn segmented_item(
     }
 
     if let Some(path) = icon_path {
-        el = el.child(icon(path, 13.0, fg));
+        let mut ic = svg()
+            .path(path)
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(fg);
+        if !active {
+            ic = ic.group_hover(group_name, |s| s.text_color(Theme::ink()));
+        }
+        el = el.child(ic);
     }
 
     el.child(label)

@@ -30,6 +30,9 @@ pub const ICON_FIT: &str = "icons/fit.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 pub const ICON_ALERT: &str = "icons/alert.svg";
 pub const ICON_FOLDER_PLUS: &str = "icons/folder-plus.svg";
+pub const ICON_EYE: &str = "icons/eye.svg";
+pub const ICON_CLOUD: &str = "icons/cloud.svg";
+pub const ICON_USER: &str = "icons/user.svg";
 
 const ICONS: &[(&str, &str)] = &[
     (
@@ -38,7 +41,7 @@ const ICONS: &[(&str, &str)] = &[
     ),
     (
         ICON_FOLDER_OPEN,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a1.5 1.5 0 0 1 1.5-1.5h4.2a1.5 1.5 0 0 1 1.15.54l1.1 1.32a1.5 1.5 0 0 0 1.15.54h6.4A1.5 1.5 0 0 1 20 9.4V11"/><path d="M3 17.5V11h17.4a1 1 0 0 1 .96 1.28l-1.55 5.4A1.5 1.5 0 0 1 18.37 19H4.5A1.5 1.5 0 0 1 3 17.5z"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4a1.5 1.5 0 0 1 1.15.54l1.1 1.32a1.5 1.5 0 0 0 1.15.54h6.1A1.5 1.5 0 0 1 20 9.4V11"/><path d="M3.5 17.5V11h16.1a1 1 0 0 1 .96 1.28l-1.46 5.2A1.5 1.5 0 0 1 17.66 19H5A1.5 1.5 0 0 1 3.5 17.5z"/></svg>"#,
     ),
     (
         ICON_FILE,
@@ -82,7 +85,7 @@ const ICONS: &[(&str, &str)] = &[
     ),
     (
         ICON_REFRESH,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4.5V11h-6.5"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.5A7.5 7.5 0 1 1 18 7.5"/><path d="M18 4v3.5h-3.5"/></svg>"#,
     ),
     (
         ICON_SIDEBAR,
@@ -128,6 +131,18 @@ const ICONS: &[(&str, &str)] = &[
         ICON_FOLDER_PLUS,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.3a1.5 1.5 0 0 1 1.15.54l1.1 1.32a1.5 1.5 0 0 0 1.15.54h7.3A1.5 1.5 0 0 1 21 8.9v8.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/><path d="M12 10.5v5"/><path d="M9.5 13h5"/></svg>"#,
     ),
+    (
+        ICON_EYE,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12s3.2-6 8.5-6 8.5 6 8.5 6-3.2 6-8.5 6-8.5-6-8.5-6z"/><circle cx="12" cy="12" r="2.75"/></svg>"#,
+    ),
+    (
+        ICON_CLOUD,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 17.5H16.5a3.2 3.2 0 1 0 0-6.4 5 5 0 1 0-9.8 1.4 2.5 2.5 0 0 0 0 5z"/></svg>"#,
+    ),
+    (
+        ICON_USER,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5v-1a4.5 4.5 0 0 1 4.5-4.5h5a4.5 4.5 0 0 1 4.5 4.5v1"/></svg>"#,
+    ),
 ];
 
 pub struct RustidianAssets;
@@ -146,5 +161,32 @@ impl AssetSource for RustidianAssets {
             .filter(|(key, _)| key.starts_with(path))
             .map(|(key, _)| SharedString::from(*key))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_icons_load_and_use_standard_24px_viewbox() {
+        let assets = RustidianAssets;
+        assert!(assets.load(ICON_REFRESH).unwrap().is_some());
+        assert!(assets.load(ICON_EYE).unwrap().is_some());
+        assert!(assets.load(ICON_CLOUD).unwrap().is_some());
+        assert!(assets.load(ICON_USER).unwrap().is_some());
+
+        for (key, svg) in ICONS {
+            assert!(svg.starts_with("<svg "), "{key} must start with <svg");
+            assert!(
+                svg.contains(r#"viewBox="0 0 24 24""#),
+                "{key} must use 0 0 24 24 viewBox"
+            );
+            assert!(svg.ends_with("</svg>"), "{key} must end with </svg>");
+            assert!(
+                assets.load(key).unwrap().is_some(),
+                "{key} must be discoverable via AssetSource::load"
+            );
+        }
     }
 }

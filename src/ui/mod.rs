@@ -1,8 +1,11 @@
 pub mod app;
+pub mod drive_modal;
 pub mod graph_view;
 pub mod input;
 pub mod inspector;
 pub mod palette;
+pub mod preview;
 pub mod primitives;
 pub mod sidebar;
 pub mod table_view;
+pub mod tooltip;

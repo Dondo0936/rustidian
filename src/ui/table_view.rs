@@ -1,13 +1,17 @@
 use std::ops::Range;
 
-use gpui::{Context, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    Context, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px, uniform_list,
+};
 
 use crate::assets::{
-    ICON_CHECK, ICON_EXTERNAL, ICON_FILE, ICON_FILE_TEXT, ICON_FOLDER_OPEN, ICON_TRASH,
+    ICON_CHECK, ICON_CLOSE, ICON_EXTERNAL, ICON_FILE, ICON_FILE_TEXT, ICON_FOLDER_OPEN, ICON_TRASH,
 };
 use crate::theme::Theme;
 use crate::ui::app::{QuickFilter, RustidianApp, Selection, SortColumn};
-use crate::ui::primitives::{ButtonVariant, action_button, filter_pill, icon};
+use crate::ui::primitives::{ButtonVariant, TooltipExt, action_button, filter_pill, icon};
+
+const MAX_BATCH_OPEN: usize = 10;
 
 impl RustidianApp {
     /// Dense virtualized file table inspired by Giấy UI `hang-hoa`:
@@ -21,11 +25,23 @@ impl RustidianApp {
         let filtered_ids = self.filtered_table_files();
         let total_rows = filtered_ids.len();
         let selected_count = self.table_selected.len();
+        let visible_selected_count = filtered_ids
+            .iter()
+            .filter(|id| self.table_selected.contains(id))
+            .count();
+        let hidden_selected_count = selected_count.saturating_sub(visible_selected_count);
         let all_visible_selected =
-            total_rows > 0 && filtered_ids.iter().all(|id| self.table_selected.contains(id));
+            total_rows > 0 && visible_selected_count == total_rows;
 
         let filtered_for_list = filtered_ids.clone();
         let filtered_for_toggle_all = filtered_ids.clone();
+        let filtered_for_reveal = filtered_ids.clone();
+        let filtered_for_open = filtered_ids.clone();
+        let selected_label = if hidden_selected_count > 0 {
+            format!("{selected_count} selected ({hidden_selected_count} hidden)")
+        } else {
+            format!("{selected_count} selected")
+        };
 
         // Zero-jump 36px bar
         let toolbar = if selected_count > 0 {
@@ -45,14 +61,22 @@ impl RustidianApp {
                         .gap(px(10.))
                         .child(
                             div()
+                                .id("batch-selected-summary")
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Theme::ink())
-                                .child(format!("{selected_count} selected")),
+                                .when(hidden_selected_count > 0, |el| {
+                                    el.paper_tooltip(format!(
+                                        "{visible_selected_count} visible and {hidden_selected_count} hidden by active filters"
+                                    ))
+                                })
+                                .child(selected_label),
                         )
                         .child(
                             action_button("batch-clear", "Clear", None, ButtonVariant::Ghost)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .paper_tooltip_with_shortcut("Clear selected table rows", "Esc")
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.table_selected.clear();
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -69,12 +93,23 @@ impl RustidianApp {
                                 Some(ICON_FOLDER_OPEN),
                                 ButtonVariant::Secondary,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(&first_id) = this.table_selected.iter().next() {
+                            .paper_tooltip(if cfg!(target_os = "macos") {
+                                "Reveal first selected file in Finder"
+                            } else {
+                                "Reveal first selected file in File Explorer"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let target_id = filtered_for_reveal
+                                    .iter()
+                                    .copied()
+                                    .find(|id| this.table_selected.contains(id))
+                                    .or_else(|| this.table_selected.iter().min().copied());
+                                if let Some(first_id) = target_id {
                                     if let Some(file) = this.vault.files.get(first_id) {
                                         cx.reveal_path(&file.abs_path);
                                     }
                                 }
+                                window.focus(&this.focus_handle, cx);
                             })),
                         )
                         .child(
@@ -84,12 +119,47 @@ impl RustidianApp {
                                 Some(ICON_EXTERNAL),
                                 ButtonVariant::Secondary,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                for &fid in &this.table_selected {
+                            .paper_tooltip(if selected_count > MAX_BATCH_OPEN {
+                                format!(
+                                    "Open first {MAX_BATCH_OPEN} of {selected_count} selected files in default app"
+                                )
+                            } else {
+                                format!(
+                                    "Open {selected_count} selected {} in default app",
+                                    if selected_count == 1 { "file" } else { "files" }
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let mut ordered: Vec<usize> = filtered_for_open
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| this.table_selected.contains(id))
+                                    .collect();
+                                let mut hidden_ids: Vec<usize> = this
+                                    .table_selected
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| !ordered.contains(id))
+                                    .collect();
+                                hidden_ids.sort_unstable();
+                                ordered.extend(hidden_ids);
+
+                                let total = ordered.len();
+                                for fid in ordered.into_iter().take(MAX_BATCH_OPEN) {
                                     if let Some(file) = this.vault.files.get(fid) {
                                         cx.open_with_system(&file.abs_path);
                                     }
                                 }
+                                if total > MAX_BATCH_OPEN {
+                                    this.show_toast(
+                                        format!(
+                                            "Opened first {MAX_BATCH_OPEN} of {total} selected files"
+                                        ),
+                                        false,
+                                    );
+                                    cx.notify();
+                                }
+                                window.focus(&this.focus_handle, cx);
                             })),
                         )
                         .child(
@@ -99,9 +169,16 @@ impl RustidianApp {
                                 Some(ICON_TRASH),
                                 ButtonVariant::Danger,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ids: Vec<usize> = this.table_selected.iter().copied().collect();
+                            .paper_tooltip(format!(
+                                "Move {selected_count} selected {} to system Trash",
+                                if selected_count == 1 { "file" } else { "files" }
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let mut ids: Vec<usize> =
+                                    this.table_selected.iter().copied().collect();
+                                ids.sort_unstable();
                                 this.trash_file_ids(&ids, cx);
+                                window.focus(&this.focus_handle, cx);
                             })),
                         ),
                 )
@@ -118,14 +195,41 @@ impl RustidianApp {
                 .border_color(Theme::hairline())
                 .child(
                     div()
-                        .w(px(260.))
-                        .flex_shrink_0()
-                        .child(self.table_filter_input.clone()),
+                        .flex_1()
+                        .min_w(px(140.))
+                        .max_w(px(260.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().min_w_0().child(self.table_filter_input.clone()))
+                        .when(!self.table_query.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .id("tbl-clear-q")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.))
+                                    .rounded(px(Theme::RADIUS_SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Theme::hover()))
+                                    .paper_tooltip("Clear table search filter")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.table_query.clear();
+                                        this.table_filter_input
+                                            .update(cx, |inp, cx| inp.clear(window, cx));
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon(ICON_CLOSE, 13.0, Theme::ink_muted())),
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
                         .gap(px(4.))
                         .child(
                             filter_pill(
@@ -134,8 +238,10 @@ impl RustidianApp {
                                 self.quick_filter == QuickFilter::All,
                                 false,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip("Show all files in current scope")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.quick_filter = QuickFilter::All;
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             })),
                         )
@@ -146,8 +252,19 @@ impl RustidianApp {
                                 self.quick_filter == QuickFilter::Markdown,
                                 false,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quick_filter = QuickFilter::Markdown;
+                            .paper_tooltip(if self.quick_filter == QuickFilter::Markdown {
+                                "Clear Markdown-only filter"
+                            } else {
+                                "Show only Markdown (.md) notes"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_filter =
+                                    if this.quick_filter == QuickFilter::Markdown {
+                                        QuickFilter::All
+                                    } else {
+                                        QuickFilter::Markdown
+                                    };
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             })),
                         )
@@ -158,8 +275,19 @@ impl RustidianApp {
                                 self.quick_filter == QuickFilter::BrokenLinks,
                                 true,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quick_filter = QuickFilter::BrokenLinks;
+                            .paper_tooltip(if self.quick_filter == QuickFilter::BrokenLinks {
+                                "Clear unresolved-link filter"
+                            } else {
+                                "Show only files with unresolved [[wikilinks]]"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_filter =
+                                    if this.quick_filter == QuickFilter::BrokenLinks {
+                                        QuickFilter::All
+                                    } else {
+                                        QuickFilter::BrokenLinks
+                                    };
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             })),
                         )
@@ -170,8 +298,18 @@ impl RustidianApp {
                                 self.quick_filter == QuickFilter::Orphans,
                                 false,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quick_filter = QuickFilter::Orphans;
+                            .paper_tooltip(if self.quick_filter == QuickFilter::Orphans {
+                                "Clear orphan filter"
+                            } else {
+                                "Show only isolated files with no links or backlinks"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_filter = if this.quick_filter == QuickFilter::Orphans {
+                                    QuickFilter::All
+                                } else {
+                                    QuickFilter::Orphans
+                                };
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             })),
                         )
@@ -204,8 +342,13 @@ impl RustidianApp {
                     .flex()
                     .items_center()
                     .child(
-                        checkbox_box("tbl-check-all", all_visible_selected).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        checkbox_box("tbl-check-all", all_visible_selected)
+                            .paper_tooltip(if all_visible_selected {
+                                "Deselect all visible rows"
+                            } else {
+                                "Select all visible rows for batch actions"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if all_visible_selected {
                                     for id in &filtered_for_toggle_all {
                                         this.table_selected.remove(id);
@@ -215,33 +358,57 @@ impl RustidianApp {
                                         this.table_selected.insert(*id);
                                     }
                                 }
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
             .child(self.sort_header("Name", SortColumn::Name, None, false, cx))
-            .child(self.sort_header("Folder", SortColumn::Folder, Some(150.0), false, cx))
-            .child(self.sort_header("Links", SortColumn::Links, Some(72.0), true, cx))
-            .child(self.sort_header("Back", SortColumn::Backlinks, Some(64.0), true, cx))
+            .child(self.sort_header("Folder", SortColumn::Folder, Some(118.0), false, cx))
+            .child(self.sort_header("Links", SortColumn::Links, Some(64.0), true, cx))
+            .child(self.sort_header("Back", SortColumn::Backlinks, Some(52.0), true, cx))
             .child(
                 div()
-                    .w(px(130.))
+                    .id("tbl-col-tags")
+                    .w(px(104.))
                     .flex_shrink_0()
-                    .pl(px(12.))
+                    .pl(px(10.))
+                    .paper_tooltip("Inline #tags extracted from each note")
                     .child("Tags"),
             )
-            .child(self.sort_header("Size", SortColumn::Size, Some(76.0), true, cx))
-            .child(self.sort_header("Modified", SortColumn::Modified, Some(128.0), true, cx));
+            .child(self.sort_header("Size", SortColumn::Size, Some(68.0), true, cx))
+            .child(self.sort_header("Modified", SortColumn::Modified, Some(112.0), true, cx));
 
         let body = if total_rows == 0 {
+            let has_filters = self.has_active_filters();
             div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(10.))
                 .text_color(Theme::ink_muted())
-                .child("No files match the current filter.")
+                .child(if has_filters {
+                    "No files match the current filter."
+                } else {
+                    "This folder has no indexed files yet."
+                })
+                .when(has_filters, |this| {
+                    this.child(
+                        action_button(
+                            "tbl-empty-clear",
+                            "Clear Filters",
+                            None,
+                            ButtonVariant::Secondary,
+                        )
+                        .paper_tooltip("Reset all active folder, #tag, quick, and search filters")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_all_filters(window, cx);
+                            window.focus(&this.focus_handle, cx);
+                        })),
+                    )
+                })
         } else {
             div().flex_1().min_h_0().w_full().child(
                 uniform_list(
@@ -282,6 +449,23 @@ impl RustidianApp {
                                 .map(|t| format!("#{t}"))
                                 .collect::<Vec<_>>()
                                 .join(" ");
+                            let all_tags_tooltip = if file.tags.is_empty() {
+                                None
+                            } else {
+                                Some(format!(
+                                    "Tags: {}",
+                                    file.tags
+                                        .iter()
+                                        .map(|t| format!("#{t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                ))
+                            };
+                            let folder_tooltip = if file.folder.is_empty() {
+                                "Vault root directory".to_string()
+                            } else {
+                                format!("Folder: {}/", file.folder)
+                            };
 
                             let row_bg = if is_active || is_checked {
                                 Theme::selected()
@@ -307,8 +491,9 @@ impl RustidianApp {
                                             s.bg(Theme::hover())
                                         }
                                     })
-                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                         this.select_file(fid, cx);
+                                        window.focus(&this.focus_handle, cx);
                                         if let gpui::ClickEvent::Mouse(m) = ev {
                                             if m.down.click_count >= 2 {
                                                 if let Some(f) = this.vault.files.get(fid) {
@@ -329,11 +514,21 @@ impl RustidianApp {
                                                     SharedString::from(format!("tbl-chk-{fid}")),
                                                     is_checked,
                                                 )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .block_mouse_except_scroll()
+                                                .paper_tooltip(if is_checked {
+                                                    "Deselect row"
+                                                } else {
+                                                    "Select row for batch actions"
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     if !this.table_selected.remove(&fid) {
                                                         this.table_selected.insert(fid);
                                                     }
+                                                    window.focus(&this.focus_handle, cx);
                                                     cx.notify();
                                                 })),
                                             ),
@@ -342,7 +537,7 @@ impl RustidianApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w(px(140.))
+                                            .min_w(px(130.))
                                             .flex()
                                             .items_center()
                                             .gap(px(7.))
@@ -382,13 +577,16 @@ impl RustidianApp {
                                     // Folder badge tinted by branch color
                                     .child(
                                         div()
-                                            .w(px(150.))
+                                            .w(px(118.))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .overflow_hidden()
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "tbl-folder-{fid}"
+                                                    )))
                                                     .max_w_full()
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
@@ -404,13 +602,14 @@ impl RustidianApp {
                                                         .unwrap_or_else(Theme::ink_muted))
                                                     .font_family(Theme::font_mono())
                                                     .text_size(px(11.))
+                                                    .paper_tooltip(folder_tooltip)
                                                     .child(folder_label),
                                             ),
                                     )
                                     // Outgoing links
                                     .child(
                                         div()
-                                            .w(px(72.))
+                                            .w(px(64.))
                                             .flex_shrink_0()
                                             .flex()
                                             .justify_end()
@@ -429,8 +628,15 @@ impl RustidianApp {
                                             .when(broken > 0, |this| {
                                                 this.child(
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "tbl-broken-{fid}"
+                                                        )))
                                                         .text_color(Theme::stamp_red())
                                                         .font_weight(FontWeight::SEMIBOLD)
+                                                        .paper_tooltip(format!(
+                                                            "{broken} unresolved {} — select row to create",
+                                                            if broken == 1 { "link" } else { "links" }
+                                                        ))
                                                         .child(format!("+{broken}!")),
                                                 )
                                             }),
@@ -438,7 +644,7 @@ impl RustidianApp {
                                     // Backlinks
                                     .child(
                                         div()
-                                            .w(px(64.))
+                                            .w(px(52.))
                                             .flex_shrink_0()
                                             .text_right()
                                             .font_family(Theme::font_mono())
@@ -453,20 +659,24 @@ impl RustidianApp {
                                     // Tags
                                     .child(
                                         div()
-                                            .w(px(130.))
+                                            .id(SharedString::from(format!("tbl-tags-{fid}")))
+                                            .w(px(104.))
                                             .flex_shrink_0()
-                                            .pl(px(12.))
+                                            .pl(px(10.))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_size(px(Theme::TEXT_SM))
                                             .text_color(Theme::ink_muted())
+                                            .when_some(all_tags_tooltip, |el, tip| {
+                                                el.paper_tooltip(tip)
+                                            })
                                             .child(tags_str),
                                     )
                                     // Size
                                     .child(
                                         div()
-                                            .w(px(76.))
+                                            .w(px(68.))
                                             .flex_shrink_0()
                                             .text_right()
                                             .font_family(Theme::font_mono())
@@ -477,7 +687,7 @@ impl RustidianApp {
                                     // Modified
                                     .child(
                                         div()
-                                            .w(px(128.))
+                                            .w(px(112.))
                                             .flex_shrink_0()
                                             .text_right()
                                             .font_family(Theme::font_mono())
@@ -514,16 +724,28 @@ impl RustidianApp {
         align_right: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.table_sort == col;
+        let searching = !self.table_query.trim().is_empty();
+        let active = !searching && self.table_sort == col;
         let arrow = if active {
-            if self.table_sort_asc { " ↑" } else { " ↓" }
+            if self.table_sort_asc { "↑" } else { "↓" }
         } else {
             ""
         };
-        let text = if align_right && !arrow.is_empty() {
+        let text = if arrow.is_empty() {
+            label.to_string()
+        } else if align_right {
             format!("{arrow} {label}")
         } else {
-            format!("{label}{arrow}")
+            format!("{label} {arrow}")
+        };
+
+        let sort_tooltip = match col {
+            SortColumn::Name => "Sort files alphabetically by name",
+            SortColumn::Folder => "Sort files by folder path",
+            SortColumn::Links => "Sort files by outgoing [[wikilink]] count",
+            SortColumn::Backlinks => "Sort files by incoming backlink count",
+            SortColumn::Size => "Sort files by file size on disk",
+            SortColumn::Modified => "Sort files by last modified date",
         };
 
         let mut el = div()
@@ -533,20 +755,22 @@ impl RustidianApp {
             .cursor_pointer()
             .text_color(if active { Theme::ink() } else { Theme::ink_muted() })
             .hover(|s| s.text_color(Theme::ink()))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .paper_tooltip(sort_tooltip)
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if this.table_sort == col {
                     this.table_sort_asc = !this.table_sort_asc;
                 } else {
                     this.table_sort = col;
                     this.table_sort_asc = true;
                 }
+                window.focus(&this.focus_handle, cx);
                 cx.notify();
             }));
 
         if let Some(w) = width {
             el = el.w(px(w)).flex_shrink_0();
         } else {
-            el = el.flex_1().min_w(px(140.));
+            el = el.flex_1().min_w(px(130.));
         }
         if align_right {
             el = el.justify_end();

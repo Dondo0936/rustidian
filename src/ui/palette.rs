@@ -1,12 +1,14 @@
 use gpui::{Context, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
 
 use crate::assets::{
-    ICON_BROKEN_LINK, ICON_FILE, ICON_FILE_TEXT, ICON_FIT, ICON_FOLDER, ICON_FOLDER_OPEN,
-    ICON_GRAPH, ICON_PLUS, ICON_REFRESH, ICON_SPLIT, ICON_TABLE, ICON_TAG,
+    ICON_BROKEN_LINK, ICON_CLOUD, ICON_EYE, ICON_FILE, ICON_FILE_TEXT, ICON_FIT, ICON_FOLDER,
+    ICON_FOLDER_OPEN, ICON_GRAPH, ICON_PLUS, ICON_REFRESH, ICON_SPLIT, ICON_TABLE, ICON_TAG,
 };
 use crate::theme::Theme;
 use crate::ui::app::{CreateKind, RustidianApp, ViewMode};
+use crate::ui::preview::native_preview_label;
 use crate::ui::primitives::icon;
+use crate::ui::tooltip::mod_shortcut;
 use crate::vault::search::fuzzy_score;
 
 #[derive(Clone, Debug)]
@@ -20,6 +22,9 @@ pub(crate) enum PaletteAction {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PaletteCommand {
+    QuickLook,
+    OpenDriveModal,
+    SyncDrive,
     NewNote,
     NewFolder,
     OpenFolder,
@@ -67,12 +72,13 @@ impl RustidianApp {
         // 2. Unresolved ghost links (create immediately!)
         for u in &self.vault.unresolved {
             if let Some(score) = fuzzy_score(&u.display, q) {
+                let create_label = format_create_note_label(&u.display);
                 scored.push((
                     score + 160,
                     PaletteEntry {
                         group: "Unresolved Links",
                         icon: ICON_BROKEN_LINK,
-                        label: format!("Create {}.md", u.display),
+                        label: create_label,
                         note: format!("referenced by {}", u.referenced_by.len()),
                         is_red: true,
                         action: PaletteAction::CreateUnresolved(u.display.clone()),
@@ -117,27 +123,101 @@ impl RustidianApp {
         }
 
         // 5. Commands
-        let commands = [
-            ("New Markdown Note", "⌘N", ICON_PLUS, PaletteCommand::NewNote),
-            ("New Folder", "⇧⌘N", ICON_FOLDER, PaletteCommand::NewFolder),
-            ("Open Folder as Vault...", "⌘O", ICON_FOLDER_OPEN, PaletteCommand::OpenFolder),
-            ("Switch to Graph View", "⌘1", ICON_GRAPH, PaletteCommand::ViewGraph),
-            ("Switch to Table View", "⌘2", ICON_TABLE, PaletteCommand::ViewTable),
-            ("Switch to Split View", "⌘3", ICON_SPLIT, PaletteCommand::ViewSplit),
-            ("Reheat Force-Directed Graph", "R", ICON_REFRESH, PaletteCommand::ReheatGraph),
-            ("Fit Graph to Viewport", "F", ICON_FIT, PaletteCommand::FitGraph),
-            ("Re-index Vault Files", "⌘R", ICON_REFRESH, PaletteCommand::RefreshVault),
+        let shift_new_folder: String = if cfg!(target_os = "macos") {
+            "⇧⌘N".to_string()
+        } else {
+            "Ctrl+Shift+N".to_string()
+        };
+        let shift_drive: String = if cfg!(target_os = "macos") {
+            "⇧⌘D".to_string()
+        } else {
+            "Ctrl+Shift+D".to_string()
+        };
+        let quick_look_label = format!("{} / Native Preview", native_preview_label());
+        let commands: [(String, String, &'static str, PaletteCommand); 12] = [
+            (
+                quick_look_label,
+                "Space".to_string(),
+                ICON_EYE,
+                PaletteCommand::QuickLook,
+            ),
+            (
+                "Connect Google Drive".to_string(),
+                shift_drive,
+                ICON_CLOUD,
+                PaletteCommand::OpenDriveModal,
+            ),
+            (
+                "Sync Google Drive Now".to_string(),
+                String::new(),
+                ICON_REFRESH,
+                PaletteCommand::SyncDrive,
+            ),
+            (
+                "New Markdown Note".to_string(),
+                mod_shortcut("N").to_string(),
+                ICON_PLUS,
+                PaletteCommand::NewNote,
+            ),
+            (
+                "New Folder".to_string(),
+                shift_new_folder,
+                ICON_FOLDER,
+                PaletteCommand::NewFolder,
+            ),
+            (
+                "Open Folder as Vault...".to_string(),
+                mod_shortcut("O").to_string(),
+                ICON_FOLDER_OPEN,
+                PaletteCommand::OpenFolder,
+            ),
+            (
+                "Switch to Graph View".to_string(),
+                mod_shortcut("1").to_string(),
+                ICON_GRAPH,
+                PaletteCommand::ViewGraph,
+            ),
+            (
+                "Switch to Table View".to_string(),
+                mod_shortcut("2").to_string(),
+                ICON_TABLE,
+                PaletteCommand::ViewTable,
+            ),
+            (
+                "Switch to Split View".to_string(),
+                mod_shortcut("3").to_string(),
+                ICON_SPLIT,
+                PaletteCommand::ViewSplit,
+            ),
+            (
+                "Reheat Force-Directed Graph".to_string(),
+                "R".to_string(),
+                ICON_REFRESH,
+                PaletteCommand::ReheatGraph,
+            ),
+            (
+                "Fit Graph to Viewport".to_string(),
+                "F".to_string(),
+                ICON_FIT,
+                PaletteCommand::FitGraph,
+            ),
+            (
+                "Re-index Vault Files".to_string(),
+                mod_shortcut("R").to_string(),
+                ICON_REFRESH,
+                PaletteCommand::RefreshVault,
+            ),
         ];
 
         for (label, hint, ic, cmd) in commands {
-            if let Some(score) = fuzzy_score(label, q) {
+            if let Some(score) = fuzzy_score(&label, q) {
                 scored.push((
                     score + if q.is_empty() { 300 } else { 120 },
                     PaletteEntry {
                         group: "Commands",
                         icon: ic,
-                        label: label.to_string(),
-                        note: hint.to_string(),
+                        label,
+                        note: hint,
                         is_red: false,
                         action: PaletteAction::Command(cmd),
                     },
@@ -155,14 +235,19 @@ impl RustidianApp {
             self.palette_selected = 0;
             return;
         }
-        let next = (self.palette_selected as isize + delta).rem_euclid(len as isize);
+        let current = self.palette_selected.min(len - 1) as isize;
+        let next = (current + delta).rem_euclid(len as isize);
         self.palette_selected = next as usize;
         cx.notify();
     }
 
     pub(crate) fn execute_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.compute_palette_entries();
-        if let Some(entry) = entries.get(self.palette_selected).cloned() {
+        if entries.is_empty() {
+            return;
+        }
+        let idx = self.palette_selected.min(entries.len() - 1);
+        if let Some(entry) = entries.get(idx).cloned() {
             self.run_palette_action(entry.action, window, cx);
         }
     }
@@ -191,6 +276,9 @@ impl RustidianApp {
                 self.rebuild_graph(cx);
             }
             PaletteAction::Command(cmd) => match cmd {
+                PaletteCommand::QuickLook => self.preview_selected_file(true, window, cx),
+                PaletteCommand::OpenDriveModal => self.open_drive_modal(window, cx),
+                PaletteCommand::SyncDrive => self.sync_google_drive_now(cx),
                 PaletteCommand::NewNote => self.open_create_modal(CreateKind::Note, window, cx),
                 PaletteCommand::NewFolder => self.open_create_modal(CreateKind::Folder, window, cx),
                 PaletteCommand::OpenFolder => self.prompt_open_folder(cx),
@@ -207,13 +295,17 @@ impl RustidianApp {
                     cx.notify();
                 }
                 PaletteCommand::ReheatGraph => {
-                    for n in &mut self.graph.nodes {
-                        n.pinned = false;
+                    if self.view_mode == ViewMode::Table {
+                        self.view_mode = ViewMode::Graph;
                     }
-                    self.graph.reheat(0.85);
-                    cx.notify();
+                    self.reheat_graph_now(cx);
                 }
-                PaletteCommand::FitGraph => self.fit_graph_now(cx),
+                PaletteCommand::FitGraph => {
+                    if self.view_mode == ViewMode::Table {
+                        self.view_mode = ViewMode::Graph;
+                    }
+                    self.fit_graph_now(cx);
+                }
                 PaletteCommand::RefreshVault => self.reload_vault_internal(true, cx),
             },
         }
@@ -242,7 +334,7 @@ impl RustidianApp {
                 div()
                     .id("palette-card")
                     .w(px(560.))
-                    .max_h(px(460.))
+                    .max_h(px(476.))
                     .bg(Theme::paper())
                     .rounded(px(Theme::RADIUS_DIALOG))
                     .shadow(Theme::overlay_shadow())
@@ -345,5 +437,26 @@ impl RustidianApp {
                             })),
                     ),
             )
+    }
+}
+
+pub(crate) fn format_create_note_label(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.to_ascii_lowercase().ends_with(".md") {
+        format!("Create {trimmed}")
+    } else {
+        format!("Create {trimmed}.md")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avoids_double_md_extension_in_create_label() {
+        assert_eq!(format_create_note_label("Unwritten Spec"), "Create Unwritten Spec.md");
+        assert_eq!(format_create_note_label("Unwritten Spec.md"), "Create Unwritten Spec.md");
+        assert_eq!(format_create_note_label("Notes/Spec.MD"), "Create Notes/Spec.MD");
     }
 }

@@ -6,16 +6,30 @@ use gpui::{
 
 use crate::assets::{ICON_FIT, ICON_REFRESH};
 use crate::colors::{ResolvedColor, with_alpha};
-use crate::graph::{EdgeKind, NodeKind};
+use crate::graph::{EdgeKind, GraphOptions, NodeKind};
 use crate::theme::Theme;
 use crate::ui::app::{DragMode, RustidianApp, Selection};
-use crate::ui::primitives::{filter_pill, tool_button};
+use crate::ui::primitives::{ButtonVariant, TooltipExt, action_button, filter_pill, tool_button};
+
+const MAX_UNFOCUSED_LABEL_CHARS: usize = 28;
+
+fn truncate_graph_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = label.chars().take(keep).collect();
+    out.push('…');
+    out
+}
 
 impl RustidianApp {
     pub(crate) fn render_graph_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.graph_bounds.clone();
         let graph_snapshot = self.graph.clone();
-        let hovered = self.hovered_node;
+        let hovered = self
+            .hovered_node
+            .filter(|&idx| idx < graph_snapshot.nodes.len());
 
         let selected_node = match &self.selection {
             Selection::File(fid) => self.graph.node_for_file(*fid),
@@ -107,6 +121,12 @@ impl RustidianApp {
                     cx.notify();
                 }),
             )
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && this.hovered_node.is_some() {
+                    this.hovered_node = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if !matches!(this.drag_mode, DragMode::None) {
                     return;
@@ -116,7 +136,11 @@ impl RustidianApp {
                 let sy = f32::from(ev.position.y - bounds.origin.y);
                 let w = f32::from(bounds.size.width).max(1.0);
                 let h = f32::from(bounds.size.height).max(1.0);
-                let hit = this.graph.hit_test(sx, sy, w, h);
+                let hit = if sx >= 0.0 && sy >= 0.0 && sx <= w && sy <= h {
+                    this.graph.hit_test(sx, sy, w, h)
+                } else {
+                    None
+                };
                 if hit != this.hovered_node {
                     this.hovered_node = hit;
                     cx.notify();
@@ -160,8 +184,15 @@ impl RustidianApp {
                             return;
                         }
 
-                        // 1. Quiet architect dot grid in world space
-                        let step_world = if graph_snapshot.zoom < 0.5 { 80.0 } else { 40.0 };
+                        // 1. Quiet architect dot grid in world space (dynamically scaled so dots never cut off)
+                        let mut step_world = 40.0_f32;
+                        let safe_zoom = graph_snapshot.zoom.max(0.05);
+                        while step_world * safe_zoom < 28.0
+                            || ((w / (step_world * safe_zoom)) * (h / (step_world * safe_zoom)))
+                                > 2200.0
+                        {
+                            step_world *= 2.0;
+                        }
                         let (w_left, w_top) = graph_snapshot.screen_to_world(0.0, 0.0, w, h);
                         let (w_right, w_bottom) = graph_snapshot.screen_to_world(w, h, w, h);
                         let start_x = (w_left / step_world).floor() * step_world;
@@ -170,9 +201,9 @@ impl RustidianApp {
                         let dot_color = rgba(0x00000014);
                         let mut gx = start_x;
                         let mut grid_dots = 0usize;
-                        while gx <= w_right && grid_dots < 2200 {
+                        while gx <= w_right && grid_dots < 3200 {
                             let mut gy = start_y;
-                            while gy <= w_bottom && grid_dots < 2200 {
+                            while gy <= w_bottom && grid_dots < 3200 {
                                 let (sx, sy) = graph_snapshot.world_to_screen(gx, gy, w, h);
                                 window.paint_quad(quad(
                                     Bounds::new(
@@ -284,6 +315,10 @@ impl RustidianApp {
 
                         // 3. Paint nodes with Perplexity/Google tonal hierarchy colors
                         let font = window.text_style().font();
+                        let dense_graph = graph_snapshot.nodes.len() > 80;
+                        let mut normal_labels: Vec<usize> = Vec::new();
+                        let mut focused_labels: Vec<usize> = Vec::new();
+
                         for (idx, node) in graph_snapshot.nodes.iter().enumerate() {
                             let (sx, sy) = screen_pts[idx];
                             if sx < -80.0 || sx > w + 80.0 || sy < -80.0 || sy > h + 80.0 {
@@ -503,8 +538,6 @@ impl RustidianApp {
                                 }
                             }
 
-                            // 4. Crisp node labels (folders always legible; files shown on zoom/focus/small vaults)
-                            let dense_graph = graph_snapshot.nodes.len() > 80;
                             let show_label = graph_snapshot.options.show_labels
                                 && (is_selected
                                     || is_hovered
@@ -515,76 +548,169 @@ impl RustidianApp {
                                     || node.degree >= 6);
 
                             if show_label {
-                                let label_size: Pixels = px(if is_selected || is_hovered {
-                                    12.0
-                                } else if matches!(node.kind, NodeKind::Folder { .. }) {
-                                    11.5
+                                if is_selected || is_hovered {
+                                    focused_labels.push(idx);
                                 } else {
-                                    11.0
-                                });
-                                let label_color = if is_selected {
-                                    match node.kind {
-                                        NodeKind::Unresolved { .. } => Theme::stamp_red(),
-                                        _ => resolved_color
-                                            .map(|c| c.accent)
-                                            .unwrap_or_else(Theme::ballpoint_blue),
-                                    }
-                                } else if dimmed {
-                                    rgb(0xb4b8bf)
-                                } else {
-                                    match node.kind {
-                                        NodeKind::Unresolved { .. } => Theme::stamp_red(),
-                                        NodeKind::Folder { .. } => resolved_color
-                                            .map(|c| c.accent)
-                                            .unwrap_or_else(Theme::ink),
-                                        NodeKind::Tag { .. } => Theme::ink_muted(),
-                                        NodeKind::File { .. } => Theme::ink(),
-                                    }
-                                };
-
-                                let label_text: gpui::SharedString = node.label.clone().into();
-                                let run = TextRun {
-                                    len: label_text.len(),
-                                    font: font.clone(),
-                                    color: label_color.into(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                };
-                                let shaped = window
-                                    .text_system()
-                                    .shape_line(label_text, label_size, &[run], None);
-                                let text_x = cx_pt - shaped.width * 0.5;
-                                let text_y = cy_pt + px(r + 4.0);
-
-                                if !dimmed {
-                                    window.paint_quad(quad(
-                                        Bounds::new(
-                                            point(text_x - px(3.), text_y - px(1.)),
-                                            size(shaped.width + px(6.), px(15.)),
-                                        ),
-                                        px(0.),
-                                        rgba(0xffffffe4),
-                                        px(0.),
-                                        gpui::transparent_black(),
-                                        BorderStyle::Solid,
-                                    ));
+                                    normal_labels.push(idx);
                                 }
-
-                                let _ = shaped.paint(
-                                    point(text_x, text_y),
-                                    px(15.0),
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
                             }
+                        }
+
+                        // 4. Paint crisp node labels in z-order (focused/hovered last so never occluded)
+                        for idx in normal_labels.into_iter().chain(focused_labels) {
+                            let node = &graph_snapshot.nodes[idx];
+                            let (sx, sy) = screen_pts[idx];
+                            let is_selected = selected_node == Some(idx);
+                            let is_hovered = hovered == Some(idx);
+                            let is_neighbor = spotlight
+                                .is_some_and(|sp| graph_snapshot.are_neighbors(sp, idx));
+                            let dimmed = spotlight.is_some() && !is_neighbor;
+                            let resolved_color = node_colors[idx];
+
+                            let r = (node.radius * graph_snapshot.zoom.clamp(0.6, 1.45)).max(4.5);
+                            let cx_pt = bounds.origin.x + px(sx);
+                            let cy_pt = bounds.origin.y + px(sy);
+
+                            let label_size: Pixels = px(if is_selected || is_hovered {
+                                12.0
+                            } else if matches!(node.kind, NodeKind::Folder { .. }) {
+                                11.5
+                            } else {
+                                11.0
+                            });
+                            let label_color = if is_selected {
+                                match node.kind {
+                                    NodeKind::Unresolved { .. } => Theme::stamp_red(),
+                                    _ => resolved_color
+                                        .map(|c| c.accent)
+                                        .unwrap_or_else(Theme::ballpoint_blue),
+                                }
+                            } else if dimmed {
+                                rgb(0xb4b8bf)
+                            } else {
+                                match node.kind {
+                                    NodeKind::Unresolved { .. } => Theme::stamp_red(),
+                                    NodeKind::Folder { .. } => resolved_color
+                                        .map(|c| c.accent)
+                                        .unwrap_or_else(Theme::ink),
+                                    NodeKind::Tag { .. } => Theme::ink_muted(),
+                                    NodeKind::File { .. } => Theme::ink(),
+                                }
+                            };
+
+                            let display_label = if is_selected || is_hovered {
+                                node.label.clone()
+                            } else {
+                                truncate_graph_label(&node.label, MAX_UNFOCUSED_LABEL_CHARS)
+                            };
+                            let label_text: gpui::SharedString = display_label.into();
+                            let run = TextRun {
+                                len: label_text.len(),
+                                font: font.clone(),
+                                color: label_color.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let shaped = window
+                                .text_system()
+                                .shape_line(label_text, label_size, &[run], None);
+                            let text_x = cx_pt - shaped.width * 0.5;
+                            let text_y = cy_pt + px(r + 4.0);
+
+                            if !dimmed {
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(text_x - px(3.), text_y - px(1.)),
+                                        size(shaped.width + px(6.), px(15.)),
+                                    ),
+                                    px(0.),
+                                    rgba(0xffffffe4),
+                                    px(0.),
+                                    gpui::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+
+                            let _ = shaped.paint(
+                                point(text_x, text_y),
+                                px(15.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
                     },
                 )
                 .size_full(),
             )
+            // Empty graph state (square paper card — Giấy UI Rule #1)
+            .when(node_count == 0, |this| {
+                let filters_or_layers_hidden = self.has_active_filters()
+                    || !options.show_folders
+                    || !options.show_orphans
+                    || !options.show_unresolved;
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .px(px(20.))
+                                .py(px(16.))
+                                .bg(Theme::paper())
+                                .border_1()
+                                .border_color(Theme::hairline())
+                                .shadow(Theme::paper_shadow())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                    if matches!(this.drag_mode, DragMode::None) {
+                                        cx.stop_propagation();
+                                        if this.hovered_node.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_size(px(Theme::TEXT_UI))
+                                        .text_color(Theme::ink_muted())
+                                        .child(if filters_or_layers_hidden {
+                                            "No graph nodes match the active filters or layer toggles."
+                                        } else {
+                                            "This folder has no indexed files yet."
+                                        }),
+                                )
+                                .when(filters_or_layers_hidden, |card| {
+                                    card.child(
+                                        action_button(
+                                            "graph-empty-reset",
+                                            "Reset Filters",
+                                            None,
+                                            ButtonVariant::Secondary,
+                                        )
+                                        .paper_tooltip(
+                                            "Clear active filters and restore default graph layers",
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.graph.options = GraphOptions::default();
+                                            this.clear_all_filters(window, cx);
+                                            window.focus(&this.focus_handle, cx);
+                                        })),
+                                    )
+                                }),
+                        ),
+                )
+            })
             // Top-left floating filter pills
             .child(
                 div()
@@ -599,20 +725,40 @@ impl RustidianApp {
                     .bg(Theme::paper())
                     .shadow(Theme::overlay_shadow())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        if matches!(this.drag_mode, DragMode::None) {
+                            cx.stop_propagation();
+                            if this.hovered_node.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         filter_pill("graph-opt-folders", "Folders", options.show_folders, false)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip(if options.show_folders {
+                                "Hide folder hub nodes in graph"
+                            } else {
+                                "Show folder hub nodes in graph"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.graph.options.show_folders = !this.graph.options.show_folders;
+                                window.focus(&this.focus_handle, cx);
                                 this.rebuild_graph(cx);
                             })),
                     )
                     .child(
-                        filter_pill("graph-opt-tags", "#Tags", options.show_tags, false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        filter_pill("graph-opt-tags", "#Tags", options.show_tags, false)
+                            .paper_tooltip(if options.show_tags {
+                                "Hide #tag nodes in graph"
+                            } else {
+                                "Show #tag nodes in graph"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.graph.options.show_tags = !this.graph.options.show_tags;
+                                window.focus(&this.focus_handle, cx);
                                 this.rebuild_graph(cx);
-                            }),
-                        ),
+                            })),
                     )
                     .child(
                         filter_pill(
@@ -621,23 +767,41 @@ impl RustidianApp {
                             options.show_unresolved,
                             true,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .paper_tooltip(if options.show_unresolved {
+                            "Hide unresolved [[wikilink]] ghost nodes"
+                        } else {
+                            "Show unresolved [[wikilink]] ghost nodes"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.graph.options.show_unresolved =
                                 !this.graph.options.show_unresolved;
+                            window.focus(&this.focus_handle, cx);
                             this.rebuild_graph(cx);
                         })),
                     )
                     .child(
                         filter_pill("graph-opt-orphans", "Orphans", options.show_orphans, false)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip(if options.show_orphans {
+                                "Hide unlinked orphan files in graph"
+                            } else {
+                                "Show unlinked orphan files in graph"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.graph.options.show_orphans = !this.graph.options.show_orphans;
+                                window.focus(&this.focus_handle, cx);
                                 this.rebuild_graph(cx);
                             })),
                     )
                     .child(
                         filter_pill("graph-opt-labels", "Labels", options.show_labels, false)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip(if options.show_labels {
+                                "Hide node title labels"
+                            } else {
+                                "Show node title labels"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.graph.options.show_labels = !this.graph.options.show_labels;
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             })),
                     ),
@@ -670,10 +834,21 @@ impl RustidianApp {
                             .text_color(Theme::paper())
                             .text_size(px(Theme::TEXT_SM))
                             .cursor_pointer()
+                            .paper_tooltip("Click to clear active folder or #tag scope")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                if matches!(this.drag_mode, DragMode::None) {
+                                    cx.stop_propagation();
+                                    if this.hovered_node.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.folder_filter = None;
                                 this.tag_filter = None;
+                                window.focus(&this.focus_handle, cx);
                                 this.rebuild_graph(cx);
                             }))
                             .child(text)
@@ -699,11 +874,24 @@ impl RustidianApp {
                     .text_size(px(11.))
                     .text_color(Theme::ink_muted())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        if matches!(this.drag_mode, DragMode::None) {
+                            cx.stop_propagation();
+                            if this.hovered_node.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .id("graph-legend-hierarchy")
                             .flex()
                             .items_center()
                             .gap(px(5.))
+                            .paper_tooltip(
+                                "Nodes inherit their top-level folder hue; select any file or folder to customize",
+                            )
                             .child(
                                 div()
                                     .size(px(8.))
@@ -715,9 +903,13 @@ impl RustidianApp {
                     )
                     .child(
                         div()
+                            .id("graph-legend-unresolved")
                             .flex()
                             .items_center()
                             .gap(px(5.))
+                            .paper_tooltip(
+                                "Dashed red nodes are [[wikilinks]] not yet on disk; double-click to create",
+                            )
                             .child(
                                 div()
                                     .size(px(8.))
@@ -731,7 +923,11 @@ impl RustidianApp {
                     )
                     .child(
                         div()
+                            .id("graph-stats-pill")
                             .font_family(Theme::font_mono())
+                            .paper_tooltip(
+                                "Visible graph nodes and edges — drag nodes to pin or scroll to zoom",
+                            )
                             .child(format!(
                                 "{node_count} nodes · {edge_count} edges{}",
                                 if is_settling { " · settling" } else { "" }
@@ -752,23 +948,34 @@ impl RustidianApp {
                     .bg(Theme::paper())
                     .shadow(Theme::overlay_shadow())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        if matches!(this.drag_mode, DragMode::None) {
+                            cx.stop_propagation();
+                            if this.hovered_node.take().is_some() {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
-                        tool_button("graph-reheat", ICON_REFRESH, false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        tool_button("graph-reheat", ICON_REFRESH, false)
+                            .paper_tooltip_with_shortcut("Reheat physics layout & unpin nodes", "R")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 for n in &mut this.graph.nodes {
                                     n.pinned = false;
                                 }
                                 this.graph.reheat(0.85);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        tool_button("graph-fit", ICON_FIT, false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        tool_button("graph-fit", ICON_FIT, false)
+                            .paper_tooltip_with_shortcut("Fit entire graph in view", "F")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.fit_graph_now(cx);
-                            },
-                        )),
+                                window.focus(&this.focus_handle, cx);
+                            })),
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(Theme::hairline()))
                     .child(
@@ -782,7 +989,8 @@ impl RustidianApp {
                             .cursor_pointer()
                             .text_color(Theme::ink_muted())
                             .hover(|s| s.bg(Theme::hover()).text_color(Theme::ink()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip("Zoom out graph")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let b = this.graph_bounds.get();
                                 this.graph.zoom_at(
                                     0.82,
@@ -791,6 +999,7 @@ impl RustidianApp {
                                     f32::from(b.size.width).max(1.0),
                                     f32::from(b.size.height).max(1.0),
                                 );
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child("−"),
@@ -804,8 +1013,10 @@ impl RustidianApp {
                             .text_color(Theme::ink_muted())
                             .cursor_pointer()
                             .hover(|s| s.text_color(Theme::ink()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip("Reset graph zoom to 100%")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.graph.zoom = 1.0;
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child(format!("{zoom_pct}%")),
@@ -821,7 +1032,8 @@ impl RustidianApp {
                             .cursor_pointer()
                             .text_color(Theme::ink_muted())
                             .hover(|s| s.bg(Theme::hover()).text_color(Theme::ink()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .paper_tooltip("Zoom in graph")
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let b = this.graph_bounds.get();
                                 this.graph.zoom_at(
                                     1.22,
@@ -830,10 +1042,25 @@ impl RustidianApp {
                                     f32::from(b.size.width).max(1.0),
                                     f32::from(b.size.height).max(1.0),
                                 );
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child("+"),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_graph_label_preserves_short_and_truncates_utf8_safely() {
+        assert_eq!(truncate_graph_label("README.md", 28), "README.md");
+        let long_vn = "Ghi chú kiến trúc hệ thống quản lý tệp tin tiếng Việt dài";
+        let truncated = truncate_graph_label(long_vn, 28);
+        assert_eq!(truncated.chars().count(), 28);
+        assert!(truncated.ends_with('…'));
     }
 }

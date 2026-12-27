@@ -3,18 +3,26 @@ use super::{EdgeKind, ForceGraph, NodeKind};
 impl ForceGraph {
     /// Returns `true` when kinetic temperature has decayed enough to stop background animation ticks.
     pub fn is_settled(&self) -> bool {
-        self.alpha < 0.008
+        self.nodes.is_empty() || self.alpha < 0.008
     }
 
     /// Re-energizes physics simulation (e.g., when user presses `R` or drags a node).
     pub fn reheat(&mut self, energy: f32) {
+        if self.nodes.is_empty() {
+            self.alpha = 0.0;
+            return;
+        }
         self.alpha = self.alpha.max(energy.clamp(0.05, 1.0));
     }
 
     /// Advances the pure-Rust force-directed layout by one damped physics tick.
     pub fn step(&mut self) {
         let n = self.nodes.len();
-        if n == 0 || self.is_settled() {
+        if n == 0 {
+            self.alpha = 0.0;
+            return;
+        }
+        if self.is_settled() {
             return;
         }
 
@@ -134,13 +142,17 @@ impl ForceGraph {
 
     /// Converts viewport-local pixel coordinates `(sx, sy)` to world coordinates.
     pub fn screen_to_world(&self, sx: f32, sy: f32, width: f32, height: f32) -> (f32, f32) {
-        let wx = (sx - width * 0.5) / self.zoom + self.pan_x;
-        let wy = (sy - height * 0.5) / self.zoom + self.pan_y;
+        let zoom = self.zoom.max(0.01);
+        let wx = (sx - width * 0.5) / zoom + self.pan_x;
+        let wy = (sy - height * 0.5) / zoom + self.pan_y;
         (wx, wy)
     }
 
     /// Zooms smoothly keeping the world point under cursor `(sx, sy)` stationary.
     pub fn zoom_at(&mut self, factor: f32, sx: f32, sy: f32, width: f32, height: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let (wx_before, wy_before) = self.screen_to_world(sx, sy, width, height);
         self.zoom = (self.zoom * factor).clamp(0.22, 3.2);
         let (wx_after, wy_after) = self.screen_to_world(sx, sy, width, height);
@@ -260,5 +272,57 @@ mod tests {
         let (wx2, wy2) = graph.screen_to_world(sx, sy, 800.0, 600.0);
         assert!((wx2 - 120.0).abs() < 0.01);
         assert!((wy2 + 55.0).abs() < 0.01);
+
+        // Non-finite or non-positive zoom factors are ignored safely
+        let prev_zoom = graph.zoom;
+        let prev_pan = (graph.pan_x, graph.pan_y);
+        graph.zoom_at(f32::NAN, sx, sy, 800.0, 600.0);
+        graph.zoom_at(f32::INFINITY, sx, sy, 800.0, 600.0);
+        graph.zoom_at(0.0, sx, sy, 800.0, 600.0);
+        graph.zoom_at(-1.0, sx, sy, 800.0, 600.0);
+        assert_eq!(graph.zoom, prev_zoom);
+        assert_eq!((graph.pan_x, graph.pan_y), prev_pan);
+    }
+
+    #[test]
+    fn empty_and_filtered_out_graphs_stay_settled_and_prune_empty_folders() {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sample-vault");
+        let vault = VaultIndex::scan(&sample).unwrap();
+
+        let mut empty = ForceGraph::from_vault(
+            &vault,
+            GraphOptions::default(),
+            None,
+            Some("nonexistent-tag-xyz"),
+            None,
+        );
+        assert!(empty.nodes.is_empty());
+        assert!(empty.is_settled(), "empty graph must start settled");
+        empty.reheat(0.85);
+        assert!(empty.is_settled(), "reheating empty graph must remain settled");
+        empty.fit_to_viewport(800.0, 600.0);
+        assert_eq!(empty.zoom, 1.0);
+
+        // Filtering by a tag should omit folders with zero matching files
+        let rust_graph = ForceGraph::from_vault(
+            &vault,
+            GraphOptions::default(),
+            None,
+            Some("rust"),
+            None,
+        );
+        for node in &rust_graph.nodes {
+            if let NodeKind::Folder { rel_path, .. } = &node.kind {
+                let prefix = format!("{rel_path}/");
+                let has_rust = vault.files.iter().any(|f| {
+                    (f.folder == *rel_path || f.folder.starts_with(&prefix))
+                        && f.tags.iter().any(|t| t == "rust")
+                });
+                assert!(
+                    has_rust,
+                    "folder {rel_path} should not appear when it has no #rust files"
+                );
+            }
+        }
     }
 }

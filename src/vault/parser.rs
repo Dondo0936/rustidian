@@ -27,6 +27,7 @@ pub fn parse_markdown(content: &str) -> ParsedMarkdown {
     let mut out = ParsedMarkdown::default();
     let mut tag_set = BTreeSet::new();
 
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let lines: Vec<&str> = content.lines().collect();
     let mut body_start = 0usize;
 
@@ -47,14 +48,22 @@ pub fn parse_markdown(content: &str) -> ParsedMarkdown {
         }
     }
 
-    // 2. Body scan (tracking fenced code blocks)
-    let mut in_fence = false;
+    // 2. Body scan (tracking fenced code blocks with matching delimiter & length)
+    let mut active_fence: Option<(char, usize)> = None;
     let mut excerpt_buf = String::new();
 
     for &line in &lines[body_start..] {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some((fence_ch, fence_len)) = active_fence {
+            if out.preview_lines.len() < 120 {
+                out.preview_lines.push(line.to_string());
+            }
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                active_fence = None;
+            }
+            continue;
+        } else if let Some(opened) = parse_opening_fence(trimmed) {
+            active_fence = Some(opened);
             if out.preview_lines.len() < 120 {
                 out.preview_lines.push(line.to_string());
             }
@@ -65,14 +74,10 @@ pub fn parse_markdown(content: &str) -> ParsedMarkdown {
             out.preview_lines.push(line.to_string());
         }
 
-        if in_fence {
-            continue;
-        }
-
         // Heading detection
         if let Some((level, text)) = parse_heading(trimmed) {
             out.headings.push((level, text.to_string()));
-        } else if excerpt_buf.len() < 160 && !trimmed.is_empty() && !trimmed.starts_with("---") {
+        } else if excerpt_buf.chars().count() < 160 && !trimmed.is_empty() && !trimmed.starts_with("---") {
             let clean = trimmed
                 .trim_start_matches(['-', '*', '>', ' '])
                 .replace("[[", "")
@@ -134,7 +139,10 @@ fn parse_frontmatter(
             let val = rest.trim();
             match key.as_str() {
                 "title" if !val.is_empty() => {
-                    *title = Some(val.trim_matches(['"', '\'']).to_string());
+                    let cleaned = val.trim_matches(['"', '\'']).trim();
+                    if !cleaned.is_empty() {
+                        *title = Some(cleaned.to_string());
+                    }
                 }
                 "tags" | "tag" => {
                     if val.is_empty() {
@@ -175,15 +183,66 @@ fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
     None
 }
 
+fn parse_opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: backtick info strings may not contain backticks (prevents inline ```foo``` opening a fence)
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, fence_ch: char, open_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= open_len && trimmed[count..].trim().is_empty()
+}
+
 fn strip_inline_code(line: &str) -> String {
+    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
-    let mut in_code = false;
-    for ch in line.chars() {
-        if ch == '`' {
-            in_code = !in_code;
-            out.push(' ');
-        } else if !in_code {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - run_start;
+            // Find matching closing run of exact same length
+            let mut search = i;
+            let mut closed_at = None;
+            while search < bytes.len() {
+                if bytes[search] == b'`' {
+                    let c_start = search;
+                    while search < bytes.len() && bytes[search] == b'`' {
+                        search += 1;
+                    }
+                    if search - c_start == tick_len {
+                        closed_at = Some(search);
+                        break;
+                    }
+                } else {
+                    search += 1;
+                }
+            }
+            if let Some(end) = closed_at {
+                out.push(' ');
+                i = end;
+            } else {
+                // Unclosed backticks are literal characters, not a code span
+                out.push_str(&line[run_start..i]);
+            }
+        } else {
+            let ch = line[i..].chars().next().unwrap();
             out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -247,7 +306,11 @@ fn extract_inline_tags(line: &str, tags: &mut BTreeSet<String>) {
                 true
             } else {
                 let prev = chars[idx - 1].1;
-                prev.is_whitespace() || matches!(prev, '(' | '[' | ',' | ';' | ':')
+                let is_md_anchor = prev == '(' && idx >= 2 && chars[idx - 2].1 == ']';
+                let is_wikilink_heading = prev == '[' && idx >= 2 && chars[idx - 2].1 == '[';
+                !is_md_anchor
+                    && !is_wikilink_heading
+                    && (prev.is_whitespace() || matches!(prev, '(' | '[' | ',' | ';' | ':'))
             };
 
             if prev_ok && idx + 1 < chars.len() {
@@ -269,9 +332,11 @@ fn extract_inline_tags(line: &str, tags: &mut BTreeSet<String>) {
                         line.len()
                     };
                     let raw = &line[byte_pos + 1..end_byte];
-                    let tag = normalize_tag(raw);
-                    if !tag.is_empty() {
-                        tags.insert(tag);
+                    if !is_hex_color_literal(raw) {
+                        let tag = normalize_tag(raw);
+                        if !tag.is_empty() {
+                            tags.insert(tag);
+                        }
                     }
                     idx = end;
                     continue;
@@ -282,11 +347,30 @@ fn extract_inline_tags(line: &str, tags: &mut BTreeSet<String>) {
     }
 }
 
+fn is_hex_color_literal(raw: &str) -> bool {
+    if !matches!(raw.len(), 3 | 4 | 6 | 8) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if raw.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if raw.len() == 6 || raw.len() == 8 {
+        return true;
+    }
+    // 3-char all-letter repeated hex like `#fff`, `#eee`, `#ccc`
+    let mut bytes = raw.bytes().map(|b| b.to_ascii_lowercase());
+    if let Some(first) = bytes.next() {
+        bytes.all(|b| b == first)
+    } else {
+        false
+    }
+}
+
 fn normalize_tag(raw: &str) -> String {
     raw.trim()
         .trim_matches(['"', '\'', '#'])
         .trim_end_matches('/')
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 #[cfg(test)]
@@ -336,5 +420,22 @@ Inline #second-brain and #graph/physics tags.
         let parsed = parse_markdown(md);
         assert_eq!(parsed.tags, vec!["alpha".to_string(), "beta".to_string()]);
         assert_eq!(parsed.excerpt, "Hello world.");
+    }
+
+    #[test]
+    fn handles_bom_empty_title_nested_fences_and_anchor_links() {
+        let md = "\u{feff}---\ntitle: \"\"\ntags: [valid, Tiếng-Việt]\n---\n\nSee [jump](#section-anchor) and [[#LocalHeading]].\nHex colors #fff #ffffff #c26401 #b3122a #abcdef are not tags.\nUnclosed ` backtick still allows [[Real Link]] and #real-tag.\nDouble-backtick ``[[Hidden]] #hidden-tag`` is ignored.\n\n````markdown\n```\n[[StillFenced]]\n#still-fenced\n~~~\n````\n\nAfter fence [[Visible Link]].\n";
+        let parsed = parse_markdown(md);
+        assert_eq!(parsed.frontmatter_title, None);
+        assert_eq!(
+            parsed.tags,
+            vec![
+                "real-tag".to_string(),
+                "tiếng-việt".to_string(),
+                "valid".to_string(),
+            ]
+        );
+        let targets: Vec<&str> = parsed.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, vec!["Real Link", "Visible Link"]);
     }
 }
