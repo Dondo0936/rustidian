@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -42,6 +42,122 @@ pub const ENV_GOOGLE_CLIENT_ID: &str = "RUSTIDIAN_GOOGLE_CLIENT_ID";
 
 /// Environment variable fallback for OAuth Desktop Client Secret (optional for PKCE).
 pub const ENV_GOOGLE_CLIENT_SECRET: &str = "RUSTIDIAN_GOOGLE_CLIENT_SECRET";
+
+/// Environment variable fallback for an optional stateless OAuth token broker base URL
+/// (e.g. an open-source Cloudflare Worker holding `GOOGLE_CLIENT_SECRET` server-side).
+pub const ENV_OAUTH_BROKER_URL: &str = "RUSTIDIAN_OAUTH_BROKER_URL";
+
+/// Required domain suffix for Google OAuth 2.0 Client IDs.
+const GOOGLE_CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
+
+/// Compile-time bundled release configuration (all optional; repository stays 100% secret-free).
+const BUNDLED_GOOGLE_CLIENT_ID: Option<&str> = option_env!("RUSTIDIAN_GOOGLE_CLIENT_ID");
+const BUNDLED_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("RUSTIDIAN_GOOGLE_CLIENT_SECRET");
+const BUNDLED_OAUTH_BROKER_URL: Option<&str> = option_env!("RUSTIDIAN_OAUTH_BROKER_URL");
+
+/// Validates a Google OAuth 2.0 Desktop Client ID.
+///
+/// Trims surrounding whitespace and requires a non-empty prefix (ASCII letters, digits, `-`, `_`,
+/// no whitespace, at least 8 characters, and at least one alphanumeric character) ending with
+/// `.apps.googleusercontent.com`.
+pub fn is_valid_google_client_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    let Some(prefix) = trimmed.strip_suffix(GOOGLE_CLIENT_ID_SUFFIX) else {
+        return false;
+    };
+    if prefix.len() < 8 {
+        return false;
+    }
+    let mut has_alnum = false;
+    for b in prefix.bytes() {
+        if b.is_ascii_alphanumeric() {
+            has_alnum = true;
+        } else if b != b'-' && b != b'_' {
+            return false;
+        }
+    }
+    has_alnum
+}
+
+/// Returns `true` when `raw` is a valid stateless OAuth Token Broker base URL
+/// (`https://...`, or `http://127.0.0.1[:port]` for local loopback testing).
+pub fn is_valid_broker_url(raw: &str) -> bool {
+    broker_token_url(raw).is_some()
+}
+
+/// Validates a stateless OAuth Token Broker base URL and returns its `{broker_url}/token` URL.
+///
+/// Rejects embedded credentials, query strings, fragments, and non-loopback plaintext `http://`.
+pub fn broker_token_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    match parsed.scheme() {
+        "https" => {
+            if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+                return None;
+            }
+        }
+        "http" => {
+            let is_loopback_v4 = matches!(
+                parsed.host(),
+                Some(url::Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST
+            );
+            if !is_loopback_v4 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    let base = trimmed.trim_end_matches('/');
+    if parsed.path().trim_end_matches('/').ends_with("/token") {
+        Some(base.to_string())
+    } else {
+        Some(format!("{base}/token"))
+    }
+}
+
+/// Returns `true` when this binary was compiled with a valid `RUSTIDIAN_GOOGLE_CLIENT_ID`.
+pub fn has_bundled_client_id() -> bool {
+    BUNDLED_GOOGLE_CLIENT_ID
+        .map(str::trim)
+        .is_some_and(is_valid_google_client_id)
+}
+
+/// Origin of the active Google OAuth Client ID (for clear UI status badges).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OAuthClientSource {
+    Custom,
+    RuntimeEnv,
+    Bundled,
+    None,
+}
+
+/// Explicit fallback values used to resolve OAuth config precedence deterministically
+/// (`custom` -> `runtime env` -> `compile-time bundled`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OAuthFallbackSources<'a> {
+    pub env_client_id: Option<&'a str>,
+    pub env_client_secret: Option<&'a str>,
+    pub env_broker_url: Option<&'a str>,
+    pub bundled_client_id: Option<&'a str>,
+    pub bundled_client_secret: Option<&'a str>,
+    pub bundled_broker_url: Option<&'a str>,
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
 
 /// Safety margin (seconds) before token expiry when a token is treated as needing refresh.
 pub const TOKEN_EXPIRY_SKEW_SECS: i64 = 60;
@@ -151,6 +267,8 @@ pub struct OAuthConfig {
     #[serde(default)]
     pub client_secret: Option<String>,
     #[serde(default)]
+    pub broker_url: Option<String>,
+    #[serde(default)]
     pub scope: DriveScope,
     #[serde(default)]
     pub synced_folder_id: Option<String>,
@@ -214,14 +332,15 @@ impl OAuthConfig {
         })
     }
 
-    /// Loads `oauth-config.json` from the OS config directory and applies environment variable
-    /// fallbacks (`RUSTIDIAN_GOOGLE_CLIENT_ID` / `RUSTIDIAN_GOOGLE_CLIENT_SECRET`) when
-    /// `client_id` is empty.
+    /// Loads `oauth-config.json` from the OS config directory and applies runtime environment
+    /// and compile-time bundled fallbacks (`RUSTIDIAN_GOOGLE_CLIENT_ID`,
+    /// `RUSTIDIAN_GOOGLE_CLIENT_SECRET`, `RUSTIDIAN_OAUTH_BROKER_URL`) when custom fields are empty.
     pub fn load() -> Self {
         Self::config_file_path()
             .map(|p| Self::load_from(&p))
             .unwrap_or_default()
             .with_env_fallback()
+            .with_bundled_fallback()
     }
 
     /// Loads `OAuthConfig` directly from an explicit JSON file path without reading environment
@@ -235,80 +354,209 @@ impl OAuthConfig {
         parsed
     }
 
-    /// Applies environment variable fallback (`RUSTIDIAN_GOOGLE_CLIENT_ID` and optionally
-    /// `RUSTIDIAN_GOOGLE_CLIENT_SECRET`) when `self.client_id` is empty.
+    /// Applies runtime environment variable fallback (`RUSTIDIAN_GOOGLE_CLIENT_ID`,
+    /// `RUSTIDIAN_GOOGLE_CLIENT_SECRET`, and `RUSTIDIAN_OAUTH_BROKER_URL`) when custom fields are empty.
     pub fn with_env_fallback(self) -> Self {
         let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID).ok();
         let env_secret = std::env::var(ENV_GOOGLE_CLIENT_SECRET).ok();
-        self.with_env_values(env_id.as_deref(), env_secret.as_deref())
+        let env_broker = std::env::var(ENV_OAUTH_BROKER_URL).ok();
+        self.with_env_values_and_broker(
+            env_id.as_deref(),
+            env_secret.as_deref(),
+            env_broker.as_deref(),
+        )
+    }
+
+    /// Applies compile-time bundled fallback (`option_env!("RUSTIDIAN_GOOGLE_CLIENT_ID")`,
+    /// `option_env!("RUSTIDIAN_GOOGLE_CLIENT_SECRET")`, `option_env!("RUSTIDIAN_OAUTH_BROKER_URL")`)
+    /// when custom/env fields are still empty.
+    pub fn with_bundled_fallback(self) -> Self {
+        self.with_env_values_and_broker(
+            BUNDLED_GOOGLE_CLIENT_ID,
+            BUNDLED_GOOGLE_CLIENT_SECRET,
+            BUNDLED_OAUTH_BROKER_URL,
+        )
     }
 
     /// Deterministic helper for applying explicit env fallback values when `client_id` is empty.
     pub fn with_env_values(
-        mut self,
+        self,
         env_client_id: Option<&str>,
         env_client_secret: Option<&str>,
     ) -> Self {
+        self.with_env_values_and_broker(env_client_id, env_client_secret, None)
+    }
+
+    /// Deterministic helper for applying fallback Client ID, Secret, and Broker URL without
+    /// overriding explicit custom settings.
+    pub fn with_env_values_and_broker(
+        mut self,
+        fallback_client_id: Option<&str>,
+        fallback_client_secret: Option<&str>,
+        fallback_broker_url: Option<&str>,
+    ) -> Self {
         self.normalize();
-        if self.client_id.is_empty() {
-            if let Some(id) = env_client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let custom_empty = self.client_id.is_empty();
+        let fallback_id = trim_non_empty(fallback_client_id);
+        let id_matches_fallback = custom_empty
+            || fallback_id
+                .map(|id| id == self.client_id.as_str())
+                .unwrap_or(false);
+
+        if custom_empty {
+            if let Some(id) = fallback_id {
                 self.client_id = id.to_string();
-                if self.client_secret.is_none() {
-                    self.client_secret = env_client_secret
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                }
             }
+        }
+        if id_matches_fallback && self.client_secret.is_none() {
+            self.client_secret = trim_non_empty(fallback_client_secret).map(ToString::to_string);
+        }
+        if self.broker_url.is_none() && (id_matches_fallback || fallback_id.is_none()) {
+            self.broker_url = trim_non_empty(fallback_broker_url).map(ToString::to_string);
         }
         self
     }
 
-    /// Returns the effective OAuth Client ID (configured value, else `RUSTIDIAN_GOOGLE_CLIENT_ID`).
-    pub fn effective_client_id(&self) -> Option<String> {
-        let trimmed = self.client_id.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-        std::env::var(ENV_GOOGLE_CLIENT_ID)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+    /// Resolves the effective Client ID using explicit precedence:
+    /// saved/entered custom value -> runtime env var -> compile-time `option_env!`.
+    pub fn resolve_client_id(&self, sources: OAuthFallbackSources<'_>) -> Option<String> {
+        trim_non_empty(Some(self.client_id.as_str()))
+            .or_else(|| trim_non_empty(sources.env_client_id))
+            .or_else(|| trim_non_empty(sources.bundled_client_id))
+            .map(ToString::to_string)
     }
 
-    /// Returns the effective OAuth Client Secret, if configured or supplied via environment
-    /// fallback when `client_id` is empty or matches `RUSTIDIAN_GOOGLE_CLIENT_ID`.
-    pub fn effective_client_secret(&self) -> Option<String> {
-        if let Some(secret) = self
-            .client_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    /// Reports which tier supplies the active Client ID.
+    pub fn resolve_client_id_source(&self, sources: OAuthFallbackSources<'_>) -> OAuthClientSource {
+        if trim_non_empty(Some(self.client_id.as_str())).is_some() {
+            OAuthClientSource::Custom
+        } else if trim_non_empty(sources.env_client_id).is_some() {
+            OAuthClientSource::RuntimeEnv
+        } else if trim_non_empty(sources.bundled_client_id).is_some() {
+            OAuthClientSource::Bundled
+        } else {
+            OAuthClientSource::None
+        }
+    }
+
+    /// Resolves the effective Client Secret using explicit precedence while never leaking a
+    /// runtime-env or bundled secret onto an unrelated custom Client ID.
+    pub fn resolve_client_secret(&self, sources: OAuthFallbackSources<'_>) -> Option<String> {
+        if let Some(secret) = trim_non_empty(self.client_secret.as_deref()) {
             return Some(secret.to_string());
         }
-        let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let id_uses_env = self.client_id.trim().is_empty()
-            || env_id
-                .as_deref()
-                .map(|id| id == self.client_id.trim())
-                .unwrap_or(false);
-        if id_uses_env {
-            std::env::var(ENV_GOOGLE_CLIENT_SECRET)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        } else {
-            None
+        let custom_id = trim_non_empty(Some(self.client_id.as_str()));
+        let env_id = trim_non_empty(sources.env_client_id);
+        let bundled_id = trim_non_empty(sources.bundled_client_id);
+        let effective_id = custom_id.or(env_id).or(bundled_id);
+
+        let allow_env = custom_id.is_none() || (env_id.is_some() && custom_id == env_id);
+        if allow_env {
+            if let Some(secret) = trim_non_empty(sources.env_client_secret) {
+                return Some(secret.to_string());
+            }
         }
+
+        let allow_bundled = (bundled_id.is_none() && custom_id.is_none() && env_id.is_none())
+            || (bundled_id.is_some() && effective_id == bundled_id);
+        if allow_bundled {
+            if let Some(secret) = trim_non_empty(sources.bundled_client_secret) {
+                return Some(secret.to_string());
+            }
+        }
+        None
     }
 
-    /// Returns `true` when an effective Client ID is available to start sign-in.
+    /// Resolves the effective optional Token Broker URL using explicit precedence:
+    /// saved/entered custom value -> runtime env var -> compile-time `option_env!`.
+    ///
+    /// Never leaks a compile-time bundled release broker onto an unrelated custom or runtime-env
+    /// Client ID.
+    pub fn resolve_broker_url(&self, sources: OAuthFallbackSources<'_>) -> Option<String> {
+        if let Some(broker) = trim_non_empty(self.broker_url.as_deref()) {
+            return Some(broker.to_string());
+        }
+        let custom_id = trim_non_empty(Some(self.client_id.as_str()));
+        let env_id = trim_non_empty(sources.env_client_id);
+        let bundled_id = trim_non_empty(sources.bundled_client_id);
+        let effective_id = custom_id.or(env_id).or(bundled_id);
+
+        let allow_env = custom_id.is_none() || env_id.is_none() || custom_id == env_id;
+        if allow_env {
+            if let Some(broker) = trim_non_empty(sources.env_broker_url) {
+                return Some(broker.to_string());
+            }
+        }
+
+        let allow_bundled = (bundled_id.is_none() && custom_id.is_none() && env_id.is_none())
+            || (bundled_id.is_some() && effective_id == bundled_id);
+        if allow_bundled {
+            if let Some(broker) = trim_non_empty(sources.bundled_broker_url) {
+                return Some(broker.to_string());
+            }
+        }
+        None
+    }
+
+    /// Returns the effective OAuth Client ID (custom -> runtime env -> compile-time bundled).
+    pub fn effective_client_id(&self) -> Option<String> {
+        let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID).ok();
+        self.resolve_client_id(OAuthFallbackSources {
+            env_client_id: env_id.as_deref(),
+            bundled_client_id: BUNDLED_GOOGLE_CLIENT_ID,
+            ..Default::default()
+        })
+    }
+
+    /// Reports which tier (`Custom`, `RuntimeEnv`, `Bundled`, or `None`) provides the active Client ID.
+    pub fn client_id_source(&self) -> OAuthClientSource {
+        let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID).ok();
+        self.resolve_client_id_source(OAuthFallbackSources {
+            env_client_id: env_id.as_deref(),
+            bundled_client_id: BUNDLED_GOOGLE_CLIENT_ID,
+            ..Default::default()
+        })
+    }
+
+    /// Returns the effective OAuth Client Secret (custom -> runtime env -> compile-time bundled),
+    /// paired strictly with matching Client ID tiers.
+    pub fn effective_client_secret(&self) -> Option<String> {
+        let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID).ok();
+        let env_secret = std::env::var(ENV_GOOGLE_CLIENT_SECRET).ok();
+        self.resolve_client_secret(OAuthFallbackSources {
+            env_client_id: env_id.as_deref(),
+            env_client_secret: env_secret.as_deref(),
+            bundled_client_id: BUNDLED_GOOGLE_CLIENT_ID,
+            bundled_client_secret: BUNDLED_GOOGLE_CLIENT_SECRET,
+            ..Default::default()
+        })
+    }
+
+    /// Returns the effective optional stateless Token Broker URL
+    /// (custom -> runtime env `RUSTIDIAN_OAUTH_BROKER_URL` -> compile-time bundled).
+    pub fn effective_broker_url(&self) -> Option<String> {
+        let env_id = std::env::var(ENV_GOOGLE_CLIENT_ID).ok();
+        let env_broker = std::env::var(ENV_OAUTH_BROKER_URL).ok();
+        self.resolve_broker_url(OAuthFallbackSources {
+            env_client_id: env_id.as_deref(),
+            env_broker_url: env_broker.as_deref(),
+            bundled_client_id: BUNDLED_GOOGLE_CLIENT_ID,
+            bundled_broker_url: BUNDLED_OAUTH_BROKER_URL,
+            ..Default::default()
+        })
+    }
+
+    /// Returns `true` when the effective Client ID is present AND passes
+    /// [`is_valid_google_client_id`].
+    pub fn has_valid_client_id(&self) -> bool {
+        self.effective_client_id()
+            .as_deref()
+            .is_some_and(is_valid_google_client_id)
+    }
+
+    /// Returns `true` when a valid effective Client ID is available to start sign-in.
     pub fn has_client_id(&self) -> bool {
-        self.effective_client_id().is_some()
+        self.has_valid_client_id()
     }
 
     /// Persists `oauth-config.json` to the platform OS config directory (never writes tokens).
@@ -351,6 +599,12 @@ impl OAuthConfig {
         self.client_id = self.client_id.trim().to_string();
         self.client_secret = self
             .client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.broker_url = self
+            .broker_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -454,13 +708,17 @@ impl PkceChallenge {
     }
 }
 
-/// Injectable OAuth HTTP endpoints (defaults to Google's production endpoints; overridable
-/// to point at a local `TcpListener` mock server in automated tests).
+/// Injectable OAuth HTTP endpoints (defaults to Google's production endpoints; supports an
+/// optional stateless Token Broker for token exchange/refresh and local mock servers in tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthEndpoints {
     pub auth_url: String,
     pub token_url: String,
     pub userinfo_url: String,
+    /// `true` when `token_url` routes through a stateless Token Broker (`{broker_url}/token`)
+    /// that attaches `client_secret` server-side — in this mode no `client_secret` is ever sent
+    /// from the binary.
+    pub uses_broker: bool,
 }
 
 impl Default for OAuthEndpoints {
@@ -476,7 +734,33 @@ impl OAuthEndpoints {
             auth_url: GOOGLE_AUTH_URL.to_string(),
             token_url: GOOGLE_TOKEN_URL.to_string(),
             userinfo_url: GOOGLE_USERINFO_URL.to_string(),
+            uses_broker: false,
         }
+    }
+
+    /// Resolves OAuth endpoints for `config`.
+    ///
+    /// When a valid `https://` (or `http://127.0.0.1` loopback) `broker_url` is configured,
+    /// token exchange and refresh POSTs route to `{broker_url}/token` without sending any
+    /// `client_secret` from the binary, while `auth_url` and `userinfo_url` continue pointing
+    /// directly to Google.
+    pub fn for_config(config: &OAuthConfig) -> Self {
+        if let Some(broker_url) = config.effective_broker_url() {
+            if let Some(token_url) = broker_token_url(&broker_url) {
+                return Self {
+                    auth_url: GOOGLE_AUTH_URL.to_string(),
+                    token_url,
+                    userinfo_url: GOOGLE_USERINFO_URL.to_string(),
+                    uses_broker: true,
+                };
+            }
+        }
+        Self::google()
+    }
+
+    /// Returns `true` when token exchange & refresh requests are routed via a stateless Token Broker.
+    pub const fn uses_broker(&self) -> bool {
+        self.uses_broker
     }
 
     /// Custom endpoints (for local HTTP mock tests).
@@ -489,6 +773,7 @@ impl OAuthEndpoints {
             auth_url: auth_url.into(),
             token_url: token_url.into(),
             userinfo_url: userinfo_url.into(),
+            uses_broker: false,
         }
     }
 }
@@ -655,15 +940,22 @@ pub fn exchange_code(
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
     ];
-    if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
-        form.push(("client_secret", secret));
+    if !endpoints.uses_broker {
+        if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("client_secret", secret));
+        }
     }
 
+    let endpoint_label = if endpoints.uses_broker {
+        "OAuth token broker endpoint"
+    } else {
+        "Google OAuth token endpoint"
+    };
     let agent = build_http_agent(Duration::from_secs(30));
     let mut response = agent
         .post(&endpoints.token_url)
         .send_form(form)
-        .context("Failed to contact Google OAuth token endpoint")?;
+        .with_context(|| format!("Failed to contact {endpoint_label}"))?;
 
     let status = response.status().as_u16();
     let body = response
@@ -721,15 +1013,22 @@ pub fn refresh_access_token(
         ("refresh_token", refresh_token),
         ("client_id", client_id),
     ];
-    if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
-        form.push(("client_secret", secret));
+    if !endpoints.uses_broker {
+        if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("client_secret", secret));
+        }
     }
 
+    let endpoint_label = if endpoints.uses_broker {
+        "OAuth token broker refresh endpoint"
+    } else {
+        "Google OAuth token refresh endpoint"
+    };
     let agent = build_http_agent(Duration::from_secs(30));
     let mut response = agent
         .post(&endpoints.token_url)
         .send_form(form)
-        .context("Failed to contact Google OAuth token refresh endpoint")?;
+        .with_context(|| format!("Failed to contact {endpoint_label}"))?;
 
     let status = response.status().as_u16();
     let body = response
@@ -830,7 +1129,11 @@ pub fn ensure_valid_token(
     let client_id = config
         .effective_client_id()
         .ok_or_else(|| anyhow!("Google OAuth Client ID is not configured"))?;
-    let client_secret = config.effective_client_secret();
+    let client_secret = if endpoints.uses_broker {
+        None
+    } else {
+        config.effective_client_secret()
+    };
 
     let mut refreshed = refresh_access_token(
         endpoints,
@@ -1193,8 +1496,9 @@ mod tests {
         let path = dir.join("oauth-config.json");
 
         let cfg = OAuthConfig {
-            client_id: "12345.apps.googleusercontent.com".to_string(),
+            client_id: "12345678-abc.apps.googleusercontent.com".to_string(),
             client_secret: Some("desktop-secret".to_string()),
+            broker_url: Some("https://oauth.rustidian.dev".to_string()),
             scope: DriveScope::FullDrive,
             synced_folder_id: Some("folder_abc".to_string()),
             synced_folder_name: Some("Rustidian".to_string()),
@@ -1207,6 +1511,18 @@ mod tests {
 
         let loaded = OAuthConfig::load_from(&path);
         assert_eq!(loaded, cfg);
+
+        // Backwards compatibility: older oauth-config.json without `broker_url` still parses cleanly
+        let legacy_path = dir.join("legacy-oauth-config.json");
+        fs::write(
+            &legacy_path,
+            r#"{"client_id":"1234567890-abc.apps.googleusercontent.com","scope":"AppFiles"}"#,
+        )
+        .expect("write legacy json");
+        let legacy = OAuthConfig::load_from(&legacy_path);
+        assert_eq!(legacy.client_id, "1234567890-abc.apps.googleusercontent.com");
+        assert_eq!(legacy.broker_url, None);
+        assert!(legacy.has_valid_client_id());
 
         // Env fallback fills empty client_id + client_secret, never overrides non-empty client_id
         let empty = OAuthConfig::default().with_env_values(Some("env-client-id"), Some("env-sec"));
@@ -1585,5 +1901,298 @@ mod tests {
 
         // Verify exactly 3 HTTP requests were made (exchange, userinfo, refresh — none for fresh check)
         assert_eq!(seen_requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn validates_google_oauth_client_id_strictly() {
+        // Invalid inputs (including the single-character "i" regression!)
+        assert!(!is_valid_google_client_id(""));
+        assert!(!is_valid_google_client_id("   "));
+        assert!(!is_valid_google_client_id("i"));
+        assert!(!is_valid_google_client_id("short.apps.googleusercontent.com"));
+        assert!(!is_valid_google_client_id("1234567.apps.googleusercontent.com"));
+        assert!(!is_valid_google_client_id("--------.apps.googleusercontent.com"));
+        assert!(!is_valid_google_client_id("1234 5678.apps.googleusercontent.com"));
+        assert!(!is_valid_google_client_id("1234567890-abc.example.com"));
+        assert!(!is_valid_google_client_id("1234567890-abc.apps.googleusercontent.com.evil.com"));
+        assert!(!is_valid_google_client_id("https://1234567890.apps.googleusercontent.com"));
+        assert!(!is_valid_google_client_id(".apps.googleusercontent.com"));
+
+        // Valid Google Desktop Client IDs (including surrounding whitespace trimmed cleanly)
+        assert!(is_valid_google_client_id("1234567890-abc.apps.googleusercontent.com"));
+        assert!(is_valid_google_client_id("  1234567890-abc_DEF9.apps.googleusercontent.com \n"));
+        assert!(is_valid_google_client_id("12345678.apps.googleusercontent.com"));
+
+        let bad_cfg = OAuthConfig {
+            client_id: "i".to_string(),
+            ..Default::default()
+        };
+        assert!(!bad_cfg.has_valid_client_id());
+        assert!(!bad_cfg.has_client_id());
+
+        let good_cfg = OAuthConfig {
+            client_id: "1234567890-abc.apps.googleusercontent.com".to_string(),
+            ..Default::default()
+        };
+        assert!(good_cfg.has_valid_client_id());
+        assert!(good_cfg.has_client_id());
+    }
+
+    #[test]
+    fn config_precedence_custom_over_runtime_env_over_bundled() {
+        let bundled_id = "11111111-bundled.apps.googleusercontent.com";
+        let env_id = "22222222-runtime.apps.googleusercontent.com";
+        let custom_id = "33333333-custom.apps.googleusercontent.com";
+
+        let bundled_only = OAuthFallbackSources {
+            bundled_client_id: Some(bundled_id),
+            bundled_client_secret: Some("bundled-secret"),
+            bundled_broker_url: Some("https://bundled.rustidian.dev"),
+            ..Default::default()
+        };
+
+        // 1. Bundled fallback when custom & runtime env are empty
+        let empty = OAuthConfig::default();
+        assert_eq!(empty.resolve_client_id(bundled_only).as_deref(), Some(bundled_id));
+        assert_eq!(empty.resolve_client_id_source(bundled_only), OAuthClientSource::Bundled);
+        assert_eq!(
+            empty.resolve_client_secret(bundled_only).as_deref(),
+            Some("bundled-secret")
+        );
+        assert_eq!(
+            empty.resolve_broker_url(bundled_only).as_deref(),
+            Some("https://bundled.rustidian.dev")
+        );
+
+        // 2. Runtime env overrides compile-time bundled (and does NOT leak bundled secret/broker onto env ID)
+        let env_and_bundled = OAuthFallbackSources {
+            env_client_id: Some(env_id),
+            env_client_secret: None,
+            env_broker_url: Some("https://env-broker.rustidian.dev"),
+            bundled_client_id: Some(bundled_id),
+            bundled_client_secret: Some("bundled-secret"),
+            bundled_broker_url: Some("https://bundled.rustidian.dev"),
+        };
+        assert_eq!(empty.resolve_client_id(env_and_bundled).as_deref(), Some(env_id));
+        assert_eq!(
+            empty.resolve_client_id_source(env_and_bundled),
+            OAuthClientSource::RuntimeEnv
+        );
+        assert_eq!(empty.resolve_client_secret(env_and_bundled), None);
+        assert_eq!(
+            empty.resolve_broker_url(env_and_bundled).as_deref(),
+            Some("https://env-broker.rustidian.dev")
+        );
+
+        // 3. Explicit custom config overrides both runtime env and bundled
+        let custom_only_id = OAuthConfig {
+            client_id: custom_id.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_only_id.resolve_client_id(env_and_bundled).as_deref(),
+            Some(custom_id)
+        );
+        assert_eq!(
+            custom_only_id.resolve_client_id_source(env_and_bundled),
+            OAuthClientSource::Custom
+        );
+        // Unrelated env/bundled secrets and brokers MUST NOT leak onto a custom Client ID
+        assert_eq!(custom_only_id.resolve_client_secret(env_and_bundled), None);
+        assert_eq!(custom_only_id.resolve_broker_url(env_and_bundled), None);
+
+        let custom_all = OAuthConfig {
+            client_id: custom_id.to_string(),
+            client_secret: Some("custom-secret".to_string()),
+            broker_url: Some("https://custom.workers.dev".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_all.resolve_client_secret(env_and_bundled).as_deref(),
+            Some("custom-secret")
+        );
+        assert_eq!(
+            custom_all.resolve_broker_url(env_and_bundled).as_deref(),
+            Some("https://custom.workers.dev")
+        );
+    }
+
+    #[test]
+    fn endpoints_for_config_and_broker_url_validation() {
+        // Without broker -> Google endpoints
+        let direct_cfg = OAuthConfig {
+            client_id: "1234567890-abc.apps.googleusercontent.com".to_string(),
+            broker_url: None,
+            ..Default::default()
+        };
+        let direct_ep = OAuthEndpoints::for_config(&direct_cfg);
+        assert_eq!(direct_ep, OAuthEndpoints::google());
+        assert!(!direct_ep.uses_broker());
+
+        // Valid https:// broker -> token_url points to {broker}/token, auth & userinfo stay Google
+        let https_cfg = OAuthConfig {
+            client_id: "1234567890-abc.apps.googleusercontent.com".to_string(),
+            broker_url: Some("https://oauth.rustidian.dev/".to_string()),
+            ..Default::default()
+        };
+        let https_ep = OAuthEndpoints::for_config(&https_cfg);
+        assert!(https_ep.uses_broker());
+        assert_eq!(https_ep.auth_url, GOOGLE_AUTH_URL);
+        assert_eq!(https_ep.userinfo_url, GOOGLE_USERINFO_URL);
+        assert_eq!(https_ep.token_url, "https://oauth.rustidian.dev/token");
+
+        // Already ending with /token does not duplicate /token/token
+        let already_token_cfg = OAuthConfig {
+            broker_url: Some("https://oauth.rustidian.dev/token".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            OAuthEndpoints::for_config(&already_token_cfg).token_url,
+            "https://oauth.rustidian.dev/token"
+        );
+
+        // Plaintext non-loopback http:// and malformed URLs are rejected and fall back safely
+        assert!(!is_valid_broker_url("http://evil.example.com"));
+        assert!(!is_valid_broker_url("ftp://oauth.rustidian.dev"));
+        assert!(!is_valid_broker_url("not-a-url"));
+        assert!(!is_valid_broker_url("https://user:pass@oauth.rustidian.dev"));
+        assert!(!is_valid_broker_url("https://oauth.rustidian.dev?x=1"));
+        assert!(is_valid_broker_url("https://oauth.rustidian.dev"));
+        assert!(is_valid_broker_url("http://127.0.0.1:8787"));
+
+        let bad_broker_cfg = OAuthConfig {
+            broker_url: Some("http://insecure.example.com".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(OAuthEndpoints::for_config(&bad_broker_cfg), OAuthEndpoints::google());
+    }
+
+    #[test]
+    fn mock_http_stateless_token_broker_exchange_and_refresh_omit_client_secret() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock broker server");
+        let addr = listener.local_addr().expect("broker addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen_paths.clone();
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let Some(req) = read_mock_request(&mut stream) else {
+                            continue;
+                        };
+                        seen_srv.lock().unwrap().push(req.path.clone());
+
+                        let (status, json) = match (req.method.as_str(), req.path.as_str()) {
+                            ("POST", "/token") => {
+                                let form: HashMap<String, String> =
+                                    url::form_urlencoded::parse(req.body.as_bytes())
+                                        .into_owned()
+                                        .collect();
+                                // CRITICAL: broker requests must NEVER carry client_secret from binary!
+                                assert!(
+                                    !form.contains_key("client_secret"),
+                                    "broker request unexpectedly sent client_secret: {form:?}"
+                                );
+                                assert_eq!(
+                                    form.get("client_id").map(String::as_str),
+                                    Some("1234567890-abc.apps.googleusercontent.com")
+                                );
+                                match form.get("grant_type").map(String::as_str) {
+                                    Some("authorization_code") => {
+                                        assert_eq!(
+                                            form.get("code").map(String::as_str),
+                                            Some("broker_code_1")
+                                        );
+                                        assert_eq!(
+                                            form.get("redirect_uri").map(String::as_str),
+                                            Some("http://127.0.0.1:43210/callback")
+                                        );
+                                        assert_eq!(
+                                            form.get("code_verifier").map(String::as_str),
+                                            Some("broker_verifier_1")
+                                        );
+                                        (
+                                            "200 OK",
+                                            r#"{"access_token":"broker_access_1","refresh_token":"broker_refresh_1","expires_in":3600,"scope":"https://www.googleapis.com/auth/drive.file"}"#,
+                                        )
+                                    }
+                                    Some("refresh_token") => {
+                                        assert_eq!(
+                                            form.get("refresh_token").map(String::as_str),
+                                            Some("broker_refresh_1")
+                                        );
+                                        (
+                                            "200 OK",
+                                            r#"{"access_token":"broker_access_2","expires_in":3600}"#,
+                                        )
+                                    }
+                                    _ => (
+                                        "400 Bad Request",
+                                        r#"{"error":"unsupported_grant_type"}"#,
+                                    ),
+                                }
+                            }
+                            _ => ("404 Not Found", r#"{"error":"not_found"}"#),
+                        };
+
+                        let _ = write_http_response(
+                            &mut stream,
+                            status,
+                            "application/json",
+                            json,
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let config = OAuthConfig {
+            client_id: "1234567890-abc.apps.googleusercontent.com".to_string(),
+            // Even if a local secret is present, broker mode must NEVER transmit it
+            client_secret: Some("should-never-be-sent".to_string()),
+            broker_url: Some(format!("http://{addr}")),
+            scope: DriveScope::AppFiles,
+            ..Default::default()
+        };
+
+        let endpoints = OAuthEndpoints::for_config(&config);
+        assert!(endpoints.uses_broker());
+        assert_eq!(endpoints.auth_url, GOOGLE_AUTH_URL);
+        assert_eq!(endpoints.userinfo_url, GOOGLE_USERINFO_URL);
+        assert_eq!(endpoints.token_url, format!("http://{addr}/token"));
+
+        // 1. Exchange code via broker
+        let mut tokens = exchange_code(
+            &endpoints,
+            &config.client_id,
+            config.effective_client_secret().as_deref(),
+            "broker_code_1",
+            "http://127.0.0.1:43210/callback",
+            "broker_verifier_1",
+        )
+        .expect("broker exchange_code succeeds");
+        assert_eq!(tokens.access_token, "broker_access_1");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("broker_refresh_1"));
+
+        // 2. Refresh via broker through ensure_valid_token
+        tokens.expires_at_unix = Utc::now().timestamp() + 10;
+        let (refreshed, did_refresh) =
+            ensure_valid_token(&endpoints, &config, &tokens).expect("broker refresh succeeds");
+        assert!(did_refresh);
+        assert_eq!(refreshed.access_token, "broker_access_2");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("broker_refresh_1"));
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().expect("join mock broker server");
+        assert_eq!(*seen_paths.lock().unwrap(), vec!["/token", "/token"]);
     }
 }

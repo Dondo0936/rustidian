@@ -5,8 +5,8 @@ use chrono::{DateTime, Local};
 use gpui::{Context, Div, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
 
 use crate::assets::{
-    ICON_CHECK, ICON_CLOSE, ICON_CLOUD, ICON_EXTERNAL, ICON_FOLDER, ICON_FOLDER_OPEN,
-    ICON_REFRESH, ICON_USER,
+    ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_CLOUD,
+    ICON_EXTERNAL, ICON_FOLDER, ICON_FOLDER_OPEN, ICON_REFRESH, ICON_USER,
 };
 use crate::theme::Theme;
 use crate::ui::app::RustidianApp;
@@ -20,7 +20,8 @@ use crate::vault::drive::{
     paths_match, shorten_home_path,
 };
 use crate::vault::drive_oauth::{
-    DriveScope, GOOGLE_CLOUD_CONSOLE_CREDENTIALS_URL, OAuthTokens,
+    DriveScope, GOOGLE_CLOUD_CONSOLE_CREDENTIALS_URL, OAuthClientSource, OAuthTokens,
+    has_bundled_client_id, is_valid_broker_url, is_valid_google_client_id,
 };
 use crate::vault::drive_sync::{RUSTIDIAN_FOLDER_NAME, local_mirror_dir};
 
@@ -83,6 +84,14 @@ impl RustidianApp {
                     format!("Signed in as {email} · Tokens stored in OS Keychain")
                 } else if is_signed_in {
                     "Signed in with Google · Tokens stored in OS Keychain".to_string()
+                } else if self.oauth_config.has_valid_client_id()
+                    && self
+                        .oauth_config
+                        .effective_broker_url()
+                        .as_deref()
+                        .is_none_or(is_valid_broker_url)
+                {
+                    "1-click OAuth 2.0 PKCE sign-in · Bidirectional local mirror sync".to_string()
                 } else {
                     "In-app OAuth 2.0 PKCE sign-in · Bidirectional local mirror sync".to_string()
                 }
@@ -1207,20 +1216,209 @@ impl RustidianApp {
             )
     }
 
+    fn render_invalid_client_id_note(
+        &self,
+        clear_btn_id: &'static str,
+        show_clear: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .bg(Theme::stamp_red_bg())
+            .border_1()
+            .border_dashed()
+            .border_color(Theme::stamp_red())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(px(Theme::TEXT_SM))
+                    .line_height(px(17.))
+                    .text_color(Theme::stamp_red())
+                    .child(icon(ICON_ALERT, 13.0, Theme::stamp_red()))
+                    .child("Expected a Google Desktop Client ID ending in .apps.googleusercontent.com"),
+            )
+            .when(show_clear, |this| {
+                this.child(
+                    div()
+                        .id(clear_btn_id)
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .bg(Theme::paper())
+                        .border_1()
+                        .border_color(gpui::rgba(0xb3122a40))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Theme::stamp_red())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::stamp_red()).text_color(Theme::paper()))
+                        .paper_tooltip("Clear invalid Client ID input")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_oauth_client_id(window, cx);
+                        }))
+                        .child("Clear"),
+                )
+            })
+    }
+
+    fn render_invalid_broker_note(
+        &self,
+        clear_btn_id: &'static str,
+        show_clear: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .bg(Theme::stamp_red_bg())
+            .border_1()
+            .border_dashed()
+            .border_color(Theme::stamp_red())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(px(Theme::TEXT_SM))
+                    .line_height(px(17.))
+                    .text_color(Theme::stamp_red())
+                    .child(icon(ICON_ALERT, 13.0, Theme::stamp_red()))
+                    .child("Expected a Token Broker URL starting with https:// (e.g. https://oauth.example.workers.dev)"),
+            )
+            .when(show_clear, |this| {
+                this.child(
+                    div()
+                        .id(clear_btn_id)
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .rounded(px(Theme::RADIUS_SM))
+                        .bg(Theme::paper())
+                        .border_1()
+                        .border_color(gpui::rgba(0xb3122a40))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Theme::stamp_red())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::stamp_red()).text_color(Theme::paper()))
+                        .paper_tooltip("Clear invalid Token Broker URL")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_oauth_broker_url(window, cx);
+                        }))
+                        .child("Clear"),
+                )
+            })
+    }
+
     fn render_google_signed_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_client_id = self.oauth_config.has_client_id();
-        let via_env_only = self.oauth_config.client_id.trim().is_empty() && has_client_id;
-        let client_ready_msg = if via_env_only {
-            "Pre-configured via RUSTIDIAN_GOOGLE_CLIENT_ID — ready for 1-click sign-in."
+        let raw_client_id = self.oauth_config.client_id.trim();
+        let has_custom_id = !raw_client_id.is_empty();
+        let effective_id = self.oauth_config.effective_client_id();
+        let has_valid_id = effective_id
+            .as_deref()
+            .is_some_and(is_valid_google_client_id);
+        let id_invalid = effective_id
+            .as_deref()
+            .is_some_and(|id| !is_valid_google_client_id(id));
+
+        let raw_broker_url = self.oauth_config.broker_url.as_deref().unwrap_or("").trim();
+        let has_custom_broker = !raw_broker_url.is_empty();
+        let effective_broker = self.oauth_config.effective_broker_url();
+        let uses_valid_broker = effective_broker
+            .as_deref()
+            .is_some_and(is_valid_broker_url);
+        let broker_invalid = effective_broker
+            .as_deref()
+            .is_some_and(|u| !is_valid_broker_url(u));
+
+        let can_sign_in = has_valid_id && !broker_invalid;
+        let client_source = self.oauth_config.client_id_source();
+        let has_any_custom_input = has_custom_id
+            || self.oauth_config.client_secret.is_some()
+            || !raw_broker_url.is_empty();
+        let advanced_open = self.oauth_advanced_open;
+
+        let ready_badge_text = match (client_source, uses_valid_broker) {
+            (OAuthClientSource::RuntimeEnv, true) => {
+                "Ready for 1-click Google sign-in · env client + Token Broker"
+            }
+            (OAuthClientSource::RuntimeEnv, false) => {
+                "Ready for 1-click Google sign-in · via RUSTIDIAN_GOOGLE_CLIENT_ID"
+            }
+            (OAuthClientSource::Bundled, true) => {
+                "Ready for 1-click Google sign-in · stateless Token Broker"
+            }
+            (_, true) => "Ready for 1-click Google sign-in · Token Broker active",
+            _ => "Ready for 1-click Google sign-in",
+        };
+
+        let security_tag = if uses_valid_broker {
+            "PKCE S256 · Token Broker · OS Keychain"
         } else {
-            "OAuth Client ID configured — ready for 1-click Google sign-in."
+            "PKCE S256 · OS Keychain"
+        };
+
+        let advanced_hint = if id_invalid || broker_invalid {
+            ("Needs fix", true)
+        } else if has_any_custom_input {
+            ("Custom active", false)
+        } else if has_bundled_client_id() || client_source == OAuthClientSource::RuntimeEnv {
+            ("Optional override", false)
+        } else {
+            ("Self-build setup", false)
+        };
+
+        let advanced_toggle_tip = if advanced_open {
+            "Collapse custom Google OAuth Desktop Client ID, Secret, and Token Broker fields"
+        } else {
+            "Expand to configure a custom Google OAuth Desktop Client ID, Secret, or Token Broker URL"
+        };
+
+        let cta_caption = if can_sign_in {
+            "Opens your default browser on a local 127.0.0.1 callback."
+        } else if id_invalid {
+            "Fix or clear the Google Client ID above before signing in."
+        } else if broker_invalid {
+            "Fix or clear the Token Broker URL above before signing in."
+        } else {
+            "Add a Google Desktop Client ID in Advanced settings to enable sign-in."
+        };
+
+        let muted_cta_tip = if id_invalid {
+            "Enter a valid Google Desktop Client ID ending in .apps.googleusercontent.com first"
+        } else if broker_invalid {
+            "Fix or clear the Token Broker URL (must start with https://) first"
+        } else {
+            "Enter a Google Desktop Client ID under Advanced settings to sign in"
         };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            // Dashed square-paper intro & scope card (unfinished/unconnected state)
+            .gap(px(12.))
+            // 1. Dashed square-paper intro, readiness badge & scope selector (unconnected state)
             .child(
                 div()
                     .bg(Theme::surface())
@@ -1256,53 +1454,10 @@ impl RustidianApp {
                                     .font_family(Theme::font_mono())
                                     .text_size(px(11.))
                                     .text_color(Theme::ink_subtle())
-                                    .child("PKCE S256 · OS Keychain"),
+                                    .child(security_tag),
                             ),
                     )
-                    .child(self.render_scope_selector("scope-signed-out", cx)),
-            )
-            // Desktop OAuth Client ID / Secret card (square paper)
-            .child(
-                div()
-                    .bg(Theme::paper())
-                    .border_1()
-                    .border_color(Theme::hairline())
-                    .p(px(14.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(Theme::TEXT_UI))
-                                    .text_color(Theme::ink())
-                                    .child("OAuth Desktop Client"),
-                            )
-                            .child(
-                                action_button(
-                                    "drive-open-gcp-console",
-                                    "Google Cloud Console",
-                                    Some(ICON_EXTERNAL),
-                                    ButtonVariant::Ghost,
-                                )
-                                .paper_tooltip(
-                                    "Open Google Cloud Console to create a Desktop App OAuth Client ID",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_drive_url(
-                                        GOOGLE_CLOUD_CONSOLE_CREDENTIALS_URL,
-                                        cx,
-                                    );
-                                })),
-                            ),
-                    )
-                    .when(has_client_id, |this| {
+                    .when(can_sign_in, |this| {
                         this.child(
                             div()
                                 .flex()
@@ -1312,49 +1467,225 @@ impl RustidianApp {
                                 .py(px(6.))
                                 .bg(Theme::added_green_bg())
                                 .text_size(px(Theme::TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(Theme::added_green())
                                 .child(icon(ICON_CHECK, 13.0, Theme::added_green()))
-                                .child(client_ready_msg),
+                                .child(ready_badge_text),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Theme::ink_muted())
-                                    .child("Google OAuth Client ID (Desktop App)"),
-                            )
-                            .child(self.oauth_client_id_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Theme::ink_muted())
-                                    .child("Client Secret (optional for Google Desktop clients)"),
-                            )
-                            .child(self.oauth_client_secret_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(Theme::ink_subtle())
-                            .child(
-                                "OAuth tokens are encrypted in your native OS Keychain and never written to config files.",
-                            ),
-                    ),
+                    .when(!advanced_open && id_invalid, |this| {
+                        this.child(self.render_invalid_client_id_note(
+                            "drive-oauth-clear-collapsed-id",
+                            has_custom_id,
+                            cx,
+                        ))
+                    })
+                    .when(!advanced_open && !id_invalid && broker_invalid, |this| {
+                        this.child(self.render_invalid_broker_note(
+                            "drive-oauth-clear-collapsed-broker",
+                            has_custom_broker,
+                            cx,
+                        ))
+                    })
+                    .child(self.render_scope_selector("scope-signed-out", cx)),
             )
-            // Waiting banner OR Sign-in CTA
+            // 2. Quiet collapsible "Advanced: Custom OAuth Client" disclosure row + optional card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("drive-oauth-advanced-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .h(px(Theme::ROW_H))
+                            .px(px(8.))
+                            .rounded(px(Theme::RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::hover()))
+                            .paper_tooltip(advanced_toggle_tip)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.oauth_advanced_open = !this.oauth_advanced_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon(
+                                        if advanced_open {
+                                            ICON_CHEVRON_DOWN
+                                        } else {
+                                            ICON_CHEVRON_RIGHT
+                                        },
+                                        13.0,
+                                        Theme::ink_muted(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(Theme::TEXT_SM))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Theme::ink_muted())
+                                            .child("Advanced: Custom OAuth Client"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(Theme::font_mono())
+                                    .text_size(px(11.))
+                                    .text_color(if advanced_hint.1 {
+                                        Theme::stamp_red()
+                                    } else {
+                                        Theme::ink_subtle()
+                                    })
+                                    .child(advanced_hint.0),
+                            ),
+                    )
+                    .when(advanced_open, |this| {
+                        this.child(
+                            div()
+                                .bg(Theme::paper())
+                                .border_1()
+                                .border_color(Theme::hairline())
+                                .p(px(14.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(Theme::TEXT_UI))
+                                                .text_color(Theme::ink())
+                                                .child("OAuth Desktop Client"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .flex_shrink_0()
+                                                .when(has_any_custom_input, |this| {
+                                                    this.child(
+                                                        action_button(
+                                                            "drive-oauth-clear-custom",
+                                                            "Clear",
+                                                            Some(ICON_CLOSE),
+                                                            ButtonVariant::Ghost,
+                                                        )
+                                                        .paper_tooltip(
+                                                            "Clear saved custom Client ID, Secret, and Token Broker URL",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.clear_custom_oauth_client(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    action_button(
+                                                        "drive-open-gcp-console",
+                                                        "Google Cloud Console",
+                                                        Some(ICON_EXTERNAL),
+                                                        ButtonVariant::Ghost,
+                                                    )
+                                                    .paper_tooltip(
+                                                        "Open Google Cloud Console to create a Desktop App OAuth Client ID",
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_drive_url(
+                                                            GOOGLE_CLOUD_CONSOLE_CREDENTIALS_URL,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Theme::ink_muted())
+                                                .child("Google OAuth Client ID (Desktop App)"),
+                                        )
+                                        .child(self.oauth_client_id_input.clone())
+                                        .when(id_invalid, |this| {
+                                            this.child(self.render_invalid_client_id_note(
+                                                "drive-oauth-clear-invalid-id",
+                                                has_custom_id,
+                                                cx,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Theme::ink_muted())
+                                                .child(if uses_valid_broker {
+                                                    "Client Secret (optional — omitted when Token Broker is active)"
+                                                } else {
+                                                    "Client Secret (optional for Google Desktop clients)"
+                                                }),
+                                        )
+                                        .child(self.oauth_client_secret_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Theme::ink_muted())
+                                                .child("Token Broker URL (optional — keeps Client Secret server-side)"),
+                                        )
+                                        .child(self.oauth_broker_url_input.clone())
+                                        .when(broker_invalid, |this| {
+                                            this.child(self.render_invalid_broker_note(
+                                                "drive-oauth-clear-invalid-broker",
+                                                has_custom_broker,
+                                                cx,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(Theme::ink_subtle())
+                                        .child(
+                                            "OAuth tokens are encrypted in your native OS Keychain and never written to config files.",
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            // 3. Waiting banner OR Primary 1-Click Sign-in CTA
             .when(self.oauth_signing_in, |this| {
                 this.child(self.render_oauth_waiting_banner(cx))
             })
@@ -1367,11 +1698,17 @@ impl RustidianApp {
                         .gap(px(10.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(Theme::TEXT_SM))
-                                .text_color(Theme::ink_muted())
-                                .child("Opens your default browser on a local 127.0.0.1 callback."),
+                                .text_color(if id_invalid || broker_invalid {
+                                    Theme::stamp_red()
+                                } else {
+                                    Theme::ink_muted()
+                                })
+                                .child(cta_caption),
                         )
-                        .child(
+                        .child(if can_sign_in {
                             action_button(
                                 "drive-oauth-signin",
                                 "Sign in with Google",
@@ -1383,8 +1720,36 @@ impl RustidianApp {
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_google_oauth_sign_in(window, cx);
-                            })),
-                        ),
+                            }))
+                            .into_any_element()
+                        } else {
+                            div()
+                                .id("drive-oauth-signin")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(Theme::RADIUS_SM))
+                                .bg(Theme::track())
+                                .border_1()
+                                .border_dashed()
+                                .border_color(Theme::rule())
+                                .text_color(Theme::ink_subtle())
+                                .text_size(px(Theme::TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Theme::hover()))
+                                .paper_tooltip(muted_cta_tip)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_google_oauth_sign_in(window, cx);
+                                }))
+                                .child(icon(ICON_USER, 14.0, Theme::ink_subtle()))
+                                .child("Sign in with Google")
+                                .into_any_element()
+                        }),
                 )
             })
     }
@@ -1401,6 +1766,11 @@ impl RustidianApp {
             .unwrap_or_else(|| "Connected Google Account".to_string());
         let selected_scope = self.oauth_config.scope;
         let granted_scope_label = granted_scope_tag(&tokens.scope);
+        let uses_broker = self
+            .oauth_config
+            .effective_broker_url()
+            .as_deref()
+            .is_some_and(is_valid_broker_url);
         let scope_needs_reauth = !selected_scope.matches_granted_scope(&tokens.scope);
         let synced_folder_id = self.oauth_config.synced_folder_id.clone();
         let synced_folder_name = self.oauth_config.synced_folder_name.clone();
@@ -1488,9 +1858,15 @@ impl RustidianApp {
                                                     .font_family(Theme::font_mono())
                                                     .text_size(px(11.))
                                                     .text_color(Theme::ink_subtle())
-                                                    .child(format!(
-                                                        "Granted scope: {granted_scope_label} · OS Keychain"
-                                                    )),
+                                                    .child(if uses_broker {
+                                                        format!(
+                                                            "Granted scope: {granted_scope_label} · Token Broker · OS Keychain"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Granted scope: {granted_scope_label} · OS Keychain"
+                                                        )
+                                                    }),
                                             ),
                                     ),
                             )

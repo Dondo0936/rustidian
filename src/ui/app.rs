@@ -34,7 +34,7 @@ use crate::vault::drive::{
 use crate::vault::drive_oauth::{
     DEFAULT_OAUTH_TIMEOUT, DriveScope, KEYCHAIN_ACCOUNT_NAME, KEYCHAIN_SERVICE_URL, OAuthConfig,
     OAuthEndpoints, OAuthTokens, ensure_valid_token, exchange_code, fetch_account_email,
-    start_loopback_session,
+    is_valid_broker_url, is_valid_google_client_id, start_loopback_session,
 };
 use crate::vault::drive_sync::{DriveApiClient, RemoteFolder, SyncReport, local_mirror_dir};
 use crate::vault::search::fuzzy_score;
@@ -248,6 +248,7 @@ pub struct RustidianApp {
     pub(crate) oauth_config: OAuthConfig,
     pub(crate) oauth_tokens: Option<OAuthTokens>,
     pub(crate) oauth_signing_in: bool,
+    pub(crate) oauth_advanced_open: bool,
     oauth_cancel: Option<Arc<AtomicBool>>,
     oauth_generation: u64,
     pub(crate) drive_syncing: bool,
@@ -255,6 +256,7 @@ pub struct RustidianApp {
     pub(crate) last_sync_report: Option<SyncReport>,
     pub(crate) oauth_client_id_input: Entity<PaperInput>,
     pub(crate) oauth_client_secret_input: Entity<PaperInput>,
+    pub(crate) oauth_broker_url_input: Entity<PaperInput>,
 
     // Feedback & OS Watcher
     pub(crate) toast: Option<ToastNotice>,
@@ -611,6 +613,48 @@ impl RustidianApp {
             });
         }
 
+        let initial_broker_url = oauth_config.broker_url.clone().unwrap_or_default();
+        let oauth_broker_url_input = cx.new(|cx| {
+            let mut input = PaperInput::new(
+                "https://oauth.example.workers.dev (optional)",
+                InputStyle::Compact,
+                cx,
+            );
+            let weak = weak_self.clone();
+            input.set_on_change(move |text, _, cx| {
+                let trimmed = text.trim().to_string();
+                let broker = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                let _ = weak.update(cx, |this, cx| {
+                    this.oauth_config.broker_url = broker;
+                    cx.notify();
+                });
+            });
+            let weak_sub = weak_self.clone();
+            input.set_on_submit(move |_, window, cx| {
+                let _ = weak_sub.update(cx, |this, cx| {
+                    this.start_google_oauth_sign_in(window, cx);
+                });
+            });
+            let weak_esc = weak_self.clone();
+            input.set_on_cancel(move |window, cx| {
+                let _ = weak_esc.update(cx, |this, cx| {
+                    this.close_drive_modal(window, cx);
+                });
+            });
+            input
+        });
+        if !initial_broker_url.is_empty() {
+            oauth_broker_url_input.update(cx, |inp, cx| {
+                inp.set_text(initial_broker_url, window, cx);
+            });
+        }
+
+        let oauth_advanced_open = !oauth_config.has_valid_client_id();
+
         // Load saved Google OAuth tokens asynchronously from the native OS Keychain
         let keychain_read = cx.read_credentials(KEYCHAIN_SERVICE_URL);
         let keychain_weak = cx.entity().downgrade();
@@ -678,6 +722,7 @@ impl RustidianApp {
             oauth_config,
             oauth_tokens: None,
             oauth_signing_in: false,
+            oauth_advanced_open,
             oauth_cancel: None,
             oauth_generation: 0,
             drive_syncing: false,
@@ -685,6 +730,7 @@ impl RustidianApp {
             last_sync_report: None,
             oauth_client_id_input,
             oauth_client_secret_input,
+            oauth_broker_url_input,
             _watcher: watcher,
             watcher_rx,
             toast: None,
@@ -1491,15 +1537,73 @@ impl RustidianApp {
         }
     }
 
+    pub(crate) fn clear_oauth_client_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.oauth_config.client_id.clear();
+        self.oauth_client_id_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        let _ = self.oauth_config.save();
+        if self.oauth_config.has_valid_client_id() {
+            self.oauth_advanced_open = false;
+            window.focus(&self.focus_handle, cx);
+            self.show_toast("Cleared custom Client ID — using default client", false);
+        } else {
+            self.oauth_advanced_open = true;
+            let focus = self.oauth_client_id_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            self.show_toast("Cleared Client ID input", false);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_oauth_broker_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.oauth_config.broker_url = None;
+        self.oauth_broker_url_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        let _ = self.oauth_config.save();
+        window.focus(&self.focus_handle, cx);
+        self.show_toast("Cleared Token Broker URL", false);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_custom_oauth_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.oauth_config.client_id.clear();
+        self.oauth_config.client_secret = None;
+        self.oauth_config.broker_url = None;
+        self.oauth_client_id_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        self.oauth_client_secret_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        self.oauth_broker_url_input
+            .update(cx, |inp, cx| inp.clear(window, cx));
+        let _ = self.oauth_config.save();
+        if self.oauth_config.has_valid_client_id() {
+            self.oauth_advanced_open = false;
+            window.focus(&self.focus_handle, cx);
+            self.show_toast("Cleared custom OAuth settings — using default client", false);
+        } else {
+            self.oauth_advanced_open = true;
+            let focus = self.oauth_client_id_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            self.show_toast("Cleared custom OAuth settings", false);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn start_google_oauth_sign_in(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Sync latest values from PaperInput fields into OAuthConfig before signing in
+        // Sync latest values from PaperInput fields into OAuthConfig before validating
         let input_id = self.oauth_client_id_input.read(cx).text().trim().to_string();
         let input_secret = self
             .oauth_client_secret_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let input_broker = self
+            .oauth_broker_url_input
             .read(cx)
             .text()
             .trim()
@@ -1510,11 +1614,16 @@ impl RustidianApp {
         } else {
             Some(input_secret)
         };
-        let _ = self.oauth_config.save();
+        self.oauth_config.broker_url = if input_broker.is_empty() {
+            None
+        } else {
+            Some(input_broker)
+        };
 
         let Some(client_id) = self.oauth_config.effective_client_id() else {
+            self.oauth_advanced_open = true;
             self.show_toast(
-                "Enter a Google Desktop OAuth Client ID (or set RUSTIDIAN_GOOGLE_CLIENT_ID)",
+                "Enter a Google Desktop Client ID ending in .apps.googleusercontent.com",
                 true,
             );
             let focus = self.oauth_client_id_input.read(cx).focus_handle(cx);
@@ -1522,7 +1631,38 @@ impl RustidianApp {
             cx.notify();
             return;
         };
-        let client_secret = self.oauth_config.effective_client_secret();
+        if !is_valid_google_client_id(&client_id) {
+            self.oauth_advanced_open = true;
+            self.show_toast(
+                "Invalid Client ID — expected a Google Desktop Client ID ending in .apps.googleusercontent.com",
+                true,
+            );
+            let focus = self.oauth_client_id_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(broker) = self.oauth_config.effective_broker_url() {
+            if !is_valid_broker_url(&broker) {
+                self.oauth_advanced_open = true;
+                self.show_toast(
+                    "Invalid Token Broker URL — expected an https:// URL",
+                    true,
+                );
+                let focus = self.oauth_broker_url_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        let _ = self.oauth_config.save();
+        let endpoints = OAuthEndpoints::for_config(&self.oauth_config);
+        let client_secret = if endpoints.uses_broker() {
+            None
+        } else {
+            self.oauth_config.effective_client_secret()
+        };
         let scope = self.oauth_config.scope;
 
         if let Some(prev_cancel) = self.oauth_cancel.take() {
@@ -1564,7 +1704,6 @@ impl RustidianApp {
                     if cancel_bg.load(Ordering::SeqCst) {
                         anyhow::bail!("Sign-in cancelled");
                     }
-                    let endpoints = OAuthEndpoints::google();
                     let mut tokens = exchange_code(
                         &endpoints,
                         &client_id,
@@ -1604,6 +1743,7 @@ impl RustidianApp {
                         }
                         this.oauth_signing_in = false;
                         this.oauth_cancel = None;
+                        this.oauth_advanced_open = false;
                         this.oauth_tokens = Some(tokens);
                         this.remote_folders = folders;
                         this.show_toast(format!("Signed in as {email_display}"), false);
@@ -1674,6 +1814,7 @@ impl RustidianApp {
         self.remote_folders.clear();
         self.last_sync_report = None;
         clear_account_folder_selection(&mut self.oauth_config);
+        self.oauth_advanced_open = !self.oauth_config.has_valid_client_id();
         let _ = self.oauth_config.save();
         let del_task = cx.delete_credentials(KEYCHAIN_SERVICE_URL);
         cx.spawn(async move |_, _| {
@@ -1702,7 +1843,7 @@ impl RustidianApp {
         cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
-                    let endpoints = OAuthEndpoints::google();
+                    let endpoints = OAuthEndpoints::for_config(&config);
                     let (valid_tokens, refreshed) =
                         ensure_valid_token(&endpoints, &config, &tokens)?;
                     let folders = DriveApiClient::google()
@@ -1800,7 +1941,7 @@ impl RustidianApp {
         cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
-                    let endpoints = OAuthEndpoints::google();
+                    let endpoints = OAuthEndpoints::for_config(&config);
                     let (valid_tokens, refreshed) =
                         ensure_valid_token(&endpoints, &config, &tokens)?;
                     let client = DriveApiClient::google();
@@ -1914,7 +2055,7 @@ impl RustidianApp {
         cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
-                    let endpoints = OAuthEndpoints::google();
+                    let endpoints = OAuthEndpoints::for_config(&config);
                     let (valid_tokens, refreshed) =
                         ensure_valid_token(&endpoints, &config, &tokens)?;
                     let local_dir = local_mirror_dir(&folder_id);
@@ -3017,8 +3158,9 @@ mod tests {
     #[test]
     fn sign_out_clears_folder_selection_while_preserving_client_config() {
         let mut cfg = OAuthConfig {
-            client_id: "123.apps.googleusercontent.com".to_string(),
+            client_id: "1234567890-abc.apps.googleusercontent.com".to_string(),
             client_secret: Some("secret".to_string()),
+            broker_url: Some("https://oauth.rustidian.dev".to_string()),
             scope: DriveScope::FullDrive,
             synced_folder_id: Some("folder_abc".to_string()),
             synced_folder_name: Some("My Vault".to_string()),
@@ -3026,8 +3168,9 @@ mod tests {
         clear_account_folder_selection(&mut cfg);
         assert_eq!(cfg.synced_folder_id, None);
         assert_eq!(cfg.synced_folder_name, None);
-        assert_eq!(cfg.client_id, "123.apps.googleusercontent.com");
+        assert_eq!(cfg.client_id, "1234567890-abc.apps.googleusercontent.com");
         assert_eq!(cfg.client_secret.as_deref(), Some("secret"));
+        assert_eq!(cfg.broker_url.as_deref(), Some("https://oauth.rustidian.dev"));
         assert_eq!(cfg.scope, DriveScope::FullDrive);
     }
 

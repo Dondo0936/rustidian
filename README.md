@@ -44,6 +44,23 @@ cargo run -- /path/to/your/folder
 - **macOS**: Xcode Command Line Tools only (`xcode-select --install`, no full Xcode needed thanks to `runtime_shaders`); renders natively via Metal.
 - **Windows**: MSVC build tools (`x86_64-pc-windows-msvc`), renders natively via DirectX 11.
 
+## Google Drive Setup (Local + 1-Click OAuth Releases)
+
+Open **Connect Cloud Drive** (`⇧⌘D` / `Ctrl+Shift+D`) to connect Google Drive via either tier:
+
+- **Tier 1 — Local Cloud Drive Mounts (Zero OAuth):** Auto-detects locally mounted **Google Drive for Desktop**, **iCloud Drive**, **OneDrive**, and **Dropbox** folders with 1-click root or subfolder vaults and no OAuth setup required.
+- **Tier 2 — In-App Google Account Sign-In (`drive.file` PKCE + Local Mirror Sync):** Defaults to Google's non-restricted `drive.file` scope (no Google CASA security audit required), creating and syncing a dedicated `Rustidian` folder in your Drive while encrypting OAuth tokens exclusively in your native OS Keychain.
+  - **Self-builders:** Create a Desktop App OAuth Client ID (`*.apps.googleusercontent.com`) in Google Cloud Console and enter it under **Advanced: Custom OAuth Client**, or export `RUSTIDIAN_GOOGLE_CLIENT_ID` at runtime.
+  - **1-Click Open-Source Releases (zero secrets in Git):** Official or team release builds can bundle a public Desktop Client ID and an optional stateless Token Broker URL at compile time (`option_env!`):
+
+```bash
+RUSTIDIAN_GOOGLE_CLIENT_ID="1234567890-abc.apps.googleusercontent.com" \
+RUSTIDIAN_OAUTH_BROKER_URL="https://oauth.your-domain.workers.dev" \
+cargo build --release
+```
+
+When `RUSTIDIAN_OAUTH_BROKER_URL` is configured, Google authorization and `userinfo` requests go straight to Google while token exchange/refresh `POST` requests route to `{broker_url}/token` (for example, a tiny stateless Cloudflare Worker holding `GOOGLE_CLIENT_SECRET` server-side so no secret is ever shipped in the binary). Precedence is always **saved custom input → runtime environment variable → compile-time bundled config**, and power users can expand **Advanced: Custom OAuth Client** to override or clear settings anytime.
+
 ## Tests
 
 ```bash

@@ -1,6 +1,9 @@
 pub mod layout;
 
+pub use layout::BranchTerritory;
+
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::vault::VaultIndex;
 
@@ -42,6 +45,21 @@ pub struct GraphNode {
     pub degree: usize,
     pub broken_count: usize,
     pub pinned: bool,
+    /// Hierarchy depth: 0 = top-level folder (or root file / tag / unresolved),
+    /// 1 = child folder, etc.; files inside a folder = `parent_folder_depth + 1`.
+    pub depth: usize,
+    /// Total files inside folder subtree for `NodeKind::Folder`; `0` for others.
+    pub subtree_count: usize,
+    /// Immediate subfolder count for `NodeKind::Folder`; `0` for others.
+    pub direct_child_folders: usize,
+    /// Immediate direct file count for `NodeKind::Folder`; `0` for others.
+    pub direct_child_files: usize,
+    /// Immediate parent folder node index for folders & files inside folders;
+    /// `None` for depth-0 folders, root files, tags, and unresolved nodes.
+    pub parent_node: Option<usize>,
+    /// Depth-0 ancestor folder node index owning this node (including depth-0 folder itself);
+    /// `None` for root files, tags, and unresolved nodes.
+    pub top_branch_node: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +67,11 @@ pub struct GraphEdge {
     pub source: usize,
     pub target: usize,
     pub kind: EdgeKind,
+    /// Source parent folder depth for `EdgeKind::FolderContains`; `0` otherwise.
+    pub depth: usize,
+    /// `true` when `EdgeKind::FolderContains` connects parent folder -> child subfolder;
+    /// `false` for folder -> leaf file or other edge kinds.
+    pub is_folder_to_folder: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +81,7 @@ pub struct GraphOptions {
     pub show_unresolved: bool,
     pub show_orphans: bool,
     pub show_labels: bool,
+    pub show_zones: bool,
 }
 
 impl Default for GraphOptions {
@@ -68,6 +92,7 @@ impl Default for GraphOptions {
             show_unresolved: true,
             show_orphans: true,
             show_labels: true,
+            show_zones: true,
         }
     }
 }
@@ -157,8 +182,15 @@ impl ForceGraph {
             HashSet::new()
         };
 
-        // 1. Folder hub nodes
+        // Rebase folder depth when scoped to a nested folder so the scoped root acts as depth-0.
+        let base_depth = folder_filter
+            .map(|ff| ff.trim_matches('/').matches('/').count())
+            .unwrap_or(0);
+
+        // 1. Folder hub nodes (sorted by depth then path so parents always precede children)
+        let mut folder_angles: HashMap<usize, f32> = HashMap::new();
         if options.show_folders {
+            let mut included_folders: Vec<(&crate::vault::FolderEntry, usize)> = Vec::new();
             for folder in &vault.folders {
                 if let Some(ff) = folder_filter {
                     let prefix = format!("{ff}/");
@@ -169,12 +201,116 @@ impl ForceGraph {
                 if prune_empty_folders && !active_folders.contains(&folder.rel_path) {
                     continue;
                 }
+                let depth = folder.depth.saturating_sub(base_depth);
+                included_folders.push((folder, depth));
+            }
+            included_folders.sort_by(|(a, da), (b, db)| {
+                da.cmp(db).then_with(|| a.rel_path.cmp(&b.rel_path))
+            });
+
+            let depth0_count = included_folders.iter().filter(|(_, d)| *d == 0).count();
+            let mut subfolder_counts_by_parent: HashMap<&str, usize> = HashMap::new();
+            for &(folder, depth) in &included_folders {
+                if depth > 0 && !folder.parent.is_empty() {
+                    *subfolder_counts_by_parent
+                        .entry(folder.parent.as_str())
+                        .or_insert(0) += 1;
+                }
+            }
+
+            let mut depth0_index = 0usize;
+            let mut placed_subfolders: HashMap<usize, usize> = HashMap::new();
+
+            for (folder, depth) in included_folders {
                 let id = nodes.len();
                 let key = format!("folder:{}", folder.rel_path);
-                let (x, y, pinned) = prev_positions
-                    .get(key.as_str())
-                    .copied()
-                    .unwrap_or_else(|| initial_spiral_pos(id, 140.0));
+                let parent_node = if depth == 0 || folder.parent.is_empty() {
+                    None
+                } else {
+                    folder_to_node.get(&folder.parent).copied()
+                };
+                let top_branch_node = if depth == 0 {
+                    Some(id)
+                } else {
+                    parent_node.and_then(|p| nodes[p].top_branch_node)
+                };
+
+                let (x, y, pinned, angle) = if depth == 0 {
+                    let k = depth0_index;
+                    depth0_index += 1;
+                    let seeded_angle = (k as f32) * TAU / (depth0_count.max(1) as f32) - FRAC_PI_2;
+                    let ring_r = 160.0 + (depth0_count as f32) * 18.0;
+                    if let Some(&(px, py, pinned)) = prev_positions.get(key.as_str()) {
+                        let a = if px.abs() > 1e-3 || py.abs() > 1e-3 {
+                            py.atan2(px)
+                        } else {
+                            seeded_angle
+                        };
+                        (px, py, pinned, a)
+                    } else {
+                        (
+                            seeded_angle.cos() * ring_r,
+                            seeded_angle.sin() * ring_r,
+                            false,
+                            seeded_angle,
+                        )
+                    }
+                } else if let Some(pid) = parent_node {
+                    let parent_x = nodes[pid].x;
+                    let parent_y = nodes[pid].y;
+                    let parent_angle = folder_angles.get(&pid).copied().unwrap_or(0.0);
+                    let sibling_total = subfolder_counts_by_parent
+                        .get(folder.parent.as_str())
+                        .copied()
+                        .unwrap_or(1);
+                    let sibling_idx = {
+                        let count = placed_subfolders.entry(pid).or_insert(0);
+                        let cur = *count;
+                        *count += 1;
+                        cur
+                    };
+                    let spread = if depth == 1 {
+                        ((sibling_total.saturating_sub(1) as f32) * 0.48).min(PI * 0.72)
+                    } else {
+                        ((sibling_total.saturating_sub(1) as f32) * 0.42).min(PI * 0.62)
+                    };
+                    let t = if sibling_total <= 1 {
+                        0.0
+                    } else {
+                        (sibling_idx as f32) / ((sibling_total - 1) as f32) - 0.5
+                    };
+                    let seeded_angle = parent_angle + t * spread;
+                    let radial_dist = match depth {
+                        1 => 115.0,
+                        2 => 80.0,
+                        _ => 60.0,
+                    };
+                    if let Some(&(px, py, pinned)) = prev_positions.get(key.as_str()) {
+                        let dx = px - parent_x;
+                        let dy = py - parent_y;
+                        let a = if dx.abs() > 1e-3 || dy.abs() > 1e-3 {
+                            dy.atan2(dx)
+                        } else {
+                            seeded_angle
+                        };
+                        (px, py, pinned, a)
+                    } else {
+                        (
+                            parent_x + seeded_angle.cos() * radial_dist,
+                            parent_y + seeded_angle.sin() * radial_dist,
+                            false,
+                            seeded_angle,
+                        )
+                    }
+                } else {
+                    let (px, py, pinned) = prev_positions
+                        .get(key.as_str())
+                        .copied()
+                        .unwrap_or_else(|| initial_spiral_pos(id, 140.0));
+                    (px, py, pinned, py.atan2(px))
+                };
+
+                let radius = folder_radius(depth, folder.total_file_count);
                 nodes.push(GraphNode {
                     id,
                     key,
@@ -182,36 +318,50 @@ impl ForceGraph {
                     subtitle: format!("{} files", folder.total_file_count),
                     kind: NodeKind::Folder {
                         rel_path: folder.rel_path.clone(),
-                        depth: folder.depth,
+                        depth,
                     },
                     x,
                     y,
                     vx: 0.0,
                     vy: 0.0,
-                    radius: 8.5,
+                    radius,
                     degree: 0,
                     broken_count: folder.broken_link_count,
                     pinned,
+                    depth,
+                    subtree_count: folder.total_file_count,
+                    direct_child_folders: 0,
+                    direct_child_files: 0,
+                    parent_node,
+                    top_branch_node,
                 });
                 folder_to_node.insert(folder.rel_path.clone(), id);
-            }
+                folder_angles.insert(id, angle);
 
-            // Connect nested folders to parent folder hubs
-            for folder in &vault.folders {
-                if !folder.parent.is_empty() {
-                    if let (Some(&parent_id), Some(&child_id)) = (
-                        folder_to_node.get(&folder.parent),
-                        folder_to_node.get(&folder.rel_path),
-                    ) {
-                        edges.push(GraphEdge {
-                            source: parent_id,
-                            target: child_id,
-                            kind: EdgeKind::FolderContains,
-                        });
-                    }
+                if let Some(pid) = parent_node {
+                    nodes[pid].direct_child_folders += 1;
+                    let parent_depth = nodes[pid].depth;
+                    edges.push(GraphEdge {
+                        source: pid,
+                        target: id,
+                        kind: EdgeKind::FolderContains,
+                        depth: parent_depth,
+                        is_folder_to_folder: true,
+                    });
                 }
             }
         }
+
+        // Precompute direct file counts per folder so leaf files orbit cleanly around their parent.
+        let mut direct_files_by_folder: HashMap<&str, usize> = HashMap::new();
+        for file in &vault.files {
+            if included_files.contains(&file.id) && !file.folder.is_empty() {
+                *direct_files_by_folder
+                    .entry(file.folder.as_str())
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut placed_files: HashMap<usize, usize> = HashMap::new();
 
         // 2. File nodes
         for file in &vault.files {
@@ -220,21 +370,47 @@ impl ForceGraph {
             }
             let id = nodes.len();
             let key = format!("file:{}", file.rel_path);
+            let parent_node = if options.show_folders {
+                folder_to_node.get(&file.folder).copied()
+            } else {
+                None
+            };
+            let depth = parent_node.map(|p| nodes[p].depth + 1).unwrap_or(0);
+            let top_branch_node = parent_node.and_then(|p| nodes[p].top_branch_node);
+
             let (x, y, pinned) = prev_positions
                 .get(key.as_str())
                 .copied()
                 .unwrap_or_else(|| {
-                    // Seed near parent folder hub if present for calmer convergence
-                    if let Some(&fnode) = folder_to_node.get(&file.folder) {
-                        let angle = (id as f32) * 2.3999632;
-                        let r = 42.0 + ((id % 7) as f32) * 9.0;
+                    // Orbit direct leaf files tightly around their parent folder hub
+                    if let Some(fnode) = parent_node {
+                        let file_total = direct_files_by_folder
+                            .get(file.folder.as_str())
+                            .copied()
+                            .unwrap_or(1);
+                        let file_idx = {
+                            let count = placed_files.entry(fnode).or_insert(0);
+                            let cur = *count;
+                            *count += 1;
+                            cur
+                        };
+                        let base_angle = folder_angles.get(&fnode).copied().unwrap_or(0.0);
+                        let ring = (file_idx / 12) as f32;
+                        let count_in_ring = file_total.min(12).max(1);
+                        let angle = base_angle
+                            + (file_idx as f32) * TAU / (count_in_ring as f32)
+                            + ring * 0.35;
+                        let orbit_r = nodes[fnode].radius
+                            + 36.0
+                            + ring * 22.0
+                            + ((file_idx % 3) as f32) * 3.5;
                         (
-                            nodes[fnode].x + angle.cos() * r,
-                            nodes[fnode].y + angle.sin() * r,
+                            nodes[fnode].x + angle.cos() * orbit_r,
+                            nodes[fnode].y + angle.sin() * orbit_r,
                             false,
                         )
                     } else {
-                        initial_spiral_pos(id, 90.0)
+                        initial_spiral_pos(id, 65.0)
                     }
                 });
 
@@ -256,21 +432,29 @@ impl ForceGraph {
                 y,
                 vx: 0.0,
                 vy: 0.0,
-                radius: 6.5,
+                radius: if file.is_markdown { 4.8 } else { 4.4 },
                 degree: 0,
                 broken_count: broken,
                 pinned,
+                depth,
+                subtree_count: 0,
+                direct_child_folders: 0,
+                direct_child_files: 0,
+                parent_node,
+                top_branch_node,
             });
             file_to_node.insert(file.id, id);
 
-            if options.show_folders {
-                if let Some(&folder_node) = folder_to_node.get(&file.folder) {
-                    edges.push(GraphEdge {
-                        source: folder_node,
-                        target: id,
-                        kind: EdgeKind::FolderContains,
-                    });
-                }
+            if let Some(folder_node) = parent_node {
+                nodes[folder_node].direct_child_files += 1;
+                let parent_depth = nodes[folder_node].depth;
+                edges.push(GraphEdge {
+                    source: folder_node,
+                    target: id,
+                    kind: EdgeKind::FolderContains,
+                    depth: parent_depth,
+                    is_folder_to_folder: false,
+                });
             }
         }
 
@@ -304,6 +488,12 @@ impl ForceGraph {
                     degree: 0,
                     broken_count: 0,
                     pinned,
+                    depth: 0,
+                    subtree_count: 0,
+                    direct_child_folders: 0,
+                    direct_child_files: 0,
+                    parent_node: None,
+                    top_branch_node: None,
                 });
                 tag_to_node.insert(tag.clone(), id);
                 for fnode in matching {
@@ -311,6 +501,8 @@ impl ForceGraph {
                         source: fnode,
                         target: id,
                         kind: EdgeKind::TagLink,
+                        depth: 0,
+                        is_folder_to_folder: false,
                     });
                 }
             }
@@ -335,6 +527,8 @@ impl ForceGraph {
                                 source: src_node,
                                 target: dst_node,
                                 kind: EdgeKind::WikiLink,
+                                depth: 0,
+                                is_folder_to_folder: false,
                             });
                         }
                     }
@@ -366,10 +560,16 @@ impl ForceGraph {
                                 y,
                                 vx: 0.0,
                                 vy: 0.0,
-                                radius: 6.5,
+                                radius: 6.0,
                                 degree: 0,
                                 broken_count: 1,
                                 pinned,
+                                depth: 0,
+                                subtree_count: 0,
+                                direct_child_folders: 0,
+                                direct_child_files: 0,
+                                parent_node: None,
+                                top_branch_node: None,
                             });
                             ghost_to_node.insert(ukey.clone(), id);
                             id
@@ -378,13 +578,15 @@ impl ForceGraph {
                             source: src_node,
                             target: ghost_node,
                             kind: EdgeKind::BrokenLink,
+                            depth: 0,
+                            is_folder_to_folder: false,
                         });
                     }
                 }
             }
         }
 
-        // Compute degrees & adjacency sets, and scale file node radii gently by connectivity
+        // Compute degrees & adjacency sets, and scale compact leaf file radii gently by connectivity
         let mut adjacency = vec![HashSet::new(); nodes.len()];
         for edge in &edges {
             adjacency[edge.source].insert(edge.target);
@@ -394,8 +596,8 @@ impl ForceGraph {
         }
         for node in &mut nodes {
             if let NodeKind::File { is_markdown, .. } = node.kind {
-                let base = if is_markdown { 6.5 } else { 5.5 };
-                node.radius = (base + (node.degree as f32).sqrt() * 2.2).min(15.0);
+                let base = if is_markdown { 4.8 } else { 4.4 };
+                node.radius = (base + (node.degree as f32).sqrt() * 0.9).min(8.2);
             }
         }
 
@@ -442,6 +644,55 @@ impl ForceGraph {
                 .adjacency
                 .get(a)
                 .is_some_and(|neighbors| neighbors.contains(&b))
+    }
+
+    /// Walks `parent_node` up to the depth-0 folder and returns `[depth0_folder, ..., parent, node_id]`.
+    /// Guarded against out-of-bounds indices and cycles.
+    pub fn ancestor_chain(&self, node_id: usize) -> Vec<usize> {
+        if node_id >= self.nodes.len() {
+            return Vec::new();
+        }
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur = node_id;
+        while cur < self.nodes.len() && visited.insert(cur) {
+            chain.push(cur);
+            match self.nodes[cur].parent_node {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Returns all node IDs whose `parent_node == Some(node_id)`.
+    pub fn immediate_children(&self, node_id: usize) -> Vec<usize> {
+        if node_id >= self.nodes.len() {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| (n.parent_node == Some(node_id)).then_some(idx))
+            .collect()
+    }
+
+    /// Returns `true` when `(src, dst)` or `(dst, src)` is a consecutive pair in `chain`.
+    pub fn is_on_ancestor_edge(&self, chain: &[usize], src: usize, dst: usize) -> bool {
+        chain
+            .windows(2)
+            .any(|w| (w[0] == src && w[1] == dst) || (w[0] == dst && w[1] == src))
+    }
+}
+
+fn folder_radius(depth: usize, total_file_count: usize) -> f32 {
+    let count_sqrt = (total_file_count as f32).sqrt();
+    match depth {
+        0 => 14.5 + count_sqrt.min(9.0) * 0.8,
+        1 => 10.5 + count_sqrt.min(6.0) * 0.45,
+        2 => 8.2 + count_sqrt.min(4.0) * 0.3,
+        _ => 6.8,
     }
 }
 
